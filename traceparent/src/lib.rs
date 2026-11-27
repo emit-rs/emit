@@ -224,24 +224,6 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /**
-Get the current [`Traceparent`] and [`Tracestate`].
-
-This method is equivalent to calling [`Traceparent::current`] and [`Tracestate::current`], but avoids some duplicate overhead.
-*/
-pub fn current() -> (Traceparent, Tracestate) {
-    todo!()
-}
-
-/**
-Set the current [`Traceparent`] and [`Tracestate`].
-
-This method is equivalent to calling [`Traceparent::push`] and [`Tracestate::push`], but avoids some duplicate overhead.
-*/
-pub fn push(traceparent: Traceparent, tracestate: Tracestate) -> Frame<TraceparentCtxt> {
-    todo!()
-}
-
-/**
 A [W3C traceparent](https://www.w3.org/TR/trace-context/#traceparent-header).
 
 This type contains `emit`'s [`TraceId`] and [`SpanId`], along with [`TraceFlags`] that determine sampling.
@@ -825,72 +807,164 @@ pub const fn in_sampled_trace_filter(match_events_outside_traces: bool) -> InSam
     InSampledTraceFilter::new(match_events_outside_traces)
 }
 
+thread_local! {
+    static ACTIVE: RefCell<Active> = RefCell::new(Active::empty());
+}
+
+/**
+Get the current [`Traceparent`] and [`Tracestate`].
+
+This method is equivalent to calling [`Traceparent::current`] and [`Tracestate::current`], but avoids some duplicate overhead.
+*/
+pub fn current() -> (Traceparent, Tracestate) {
+    todo!()
+}
+
+/**
+Set the current [`Traceparent`] and [`Tracestate`].
+
+This method is equivalent to calling [`Traceparent::push`] and [`Tracestate::push`], but avoids some duplicate overhead.
+*/
+pub fn push(traceparent: Traceparent, tracestate: Tracestate) -> Frame<TraceparentCtxt> {
+    todo!()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct Active {
+    ctxt: Option<ActiveCtxt>,
+    state: Option<Tracestate>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ActiveCtxt {
     trace_id: TraceId,
     span_parent: Option<SpanId>,
     span_id: SpanId,
-    flags: TraceFlags,
-    state: Option<Tracestate>,
+    trace_flags: TraceFlags,
+}
+
+impl ActiveCtxt {
+    fn new_root(
+        trace_id: Option<TraceId>,
+        span_id: Option<SpanId>,
+        trace_flags: Option<TraceFlags>,
+    ) -> Option<Self> {
+        Some(ActiveCtxt {
+            trace_id: trace_id?,
+            span_parent: None,
+            span_id: span_id?,
+            trace_flags: trace_flags.unwrap_or(TraceFlags::SAMPLED),
+        })
+    }
+
+    fn new_child(
+        trace_id: TraceId,
+        span_parent: SpanId,
+        span_id: SpanId,
+        trace_flags: TraceFlags,
+    ) -> Self {
+        ActiveCtxt {
+            trace_id,
+            span_parent: Some(span_parent),
+            span_id,
+            trace_flags,
+        }
+    }
+
+    fn into_traceparent(self) -> Traceparent {
+        Traceparent::new(Some(self.trace_id), Some(self.span_id), self.trace_flags)
+    }
+}
+
+impl Active {
+    const fn empty() -> Self {
+        Active {
+            ctxt: None,
+            state: None,
+        }
+    }
+
+    fn join_child(self, incoming: Incoming) -> Active {
+        // The logic here is intentionally simplistic and ignores edge cases around attempting
+        // to join spans from different traces together. The goal is to have a simple set of rules
+        // that behaves consistently with standard `emit` features, so cases where it diverges
+        // are at least easier to debug
+
+        let Some(current_ctxt) = self.ctxt else {
+            // We're starting a new trace
+
+            return Active {
+                ctxt: ActiveCtxt::new_root(
+                    incoming.trace_id,
+                    incoming.span_id,
+                    incoming.trace_flags,
+                ),
+                state: incoming.state.or(self.state),
+            };
+        };
+
+        // We're joining the active trace
+        let incoming_span_id = incoming.span_id.unwrap_or(current_ctxt.span_id);
+
+        if current_ctxt.span_id == incoming_span_id {
+            // We're in the same span
+
+            return self;
+        };
+
+        // This is a new span for our trace
+
+        if (current_ctxt.trace_flags & incoming.trace_flags.unwrap_or(current_ctxt.trace_flags))
+            .is_sampled()
+        {
+            // Both ours and the incoming contexts are sampled; join to our trace
+
+            return Active {
+                ctxt: Some(ActiveCtxt::new_child(
+                    current_ctxt.trace_id,
+                    current_ctxt.span_id,
+                    incoming_span_id,
+                    current_ctxt.trace_flags,
+                )),
+                state: incoming.state.or(self.state),
+            };
+        }
+
+        // Either our context or the incoming is unsampled; pretend we never saw it
+        self
+    }
+
+    fn into_parts(self) -> (Traceparent, Tracestate) {
+        (
+            self.ctxt
+                .map(|ctxt| ctxt.into_traceparent())
+                .unwrap_or(Traceparent::empty()),
+            self.state.unwrap_or(Tracestate::empty()),
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
 struct Incoming {
     trace_id: Option<TraceId>,
     span_id: Option<SpanId>,
-    flags: Option<TraceFlags>,
+    trace_flags: Option<TraceFlags>,
     state: Option<Tracestate>,
 }
 
-fn join_child(current: Option<Active>, incoming: Incoming) -> Option<Active> {
-    // The logic here is intentionally simplistic and ignores edge cases around attempting
-    // to join spans from different traces together. The goal is to have a simple set of rules
-    // that behaves consistently with standard `emit` features, so cases where it diverges
-    // are at least easier to debug
-
-    let Some(current) = current else {
-        // We're starting a new trace
-
-        return Some(Active {
-            trace_id: incoming.trace_id?,
-            span_parent: None,
-            span_id: incoming.span_id?,
-            flags: incoming.flags.unwrap_or(TraceFlags::SAMPLED),
-            state: incoming.state,
-        });
-    };
-
-    // We're joining the active trace
-    let incoming_span_id = incoming.span_id.unwrap_or(current.span_id);
-
-    if current.span_id == incoming_span_id {
-        // We're in the same span
-
-        return Some(current);
-    };
-
-    // This is a new span for our trace
-    let incoming_trace_flags = incoming.flags.unwrap_or(current.flags);
-
-    if (current.flags & incoming_trace_flags).is_sampled() {
-        // Both ours and the incoming contexts are sampled; join to our trace
-        let incoming_state = incoming.state.or(current.state);
-
-        return Some(Active {
-            trace_id: current.trace_id,
-            span_parent: Some(current.span_id),
-            span_id: incoming_span_id,
-            flags: current.flags,
-            state: incoming_state,
-        });
+impl Incoming {
+    fn from_props(props: impl Props, disregard: bool) -> Self {
+        Incoming {
+            trace_id: props.pull(KEY_TRACE_ID),
+            span_id: props.pull(KEY_SPAN_ID),
+            trace_flags: if disregard {
+                Some(TraceFlags::EMPTY)
+            } else {
+                Some(TraceFlags::SAMPLED)
+            },
+            state: None,
+        }
     }
-
-    // Either our context or the incoming is unsampled; pretend we never saw it
-    Some(current)
-}
-
-thread_local! {
-    static ACTIVE: RefCell<Option<Active>> = RefCell::new(None);
 }
 
 #[cfg(test)]
@@ -960,112 +1034,479 @@ mod tests {
         for (current, incoming, expected) in [
             // New sampled trace
             (
-                None,
+                Active::empty(),
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
                     span_id: Some(SpanId::from_u64(1).unwrap()),
-                    flags: Some(TraceFlags::SAMPLED),
+                    trace_flags: Some(TraceFlags::SAMPLED),
                     state: Some(Tracestate::new_raw("a=1")),
                 },
-                Some(Active {
-                    trace_id: TraceId::from_u128(1).unwrap(),
-                    span_parent: None,
-                    span_id: SpanId::from_u64(1).unwrap(),
-                    flags: TraceFlags::SAMPLED,
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
                     state: Some(Tracestate::new_raw("a=1")),
-                }),
+                },
             ),
             // New unsampled trace
             (
-                None,
+                Active::empty(),
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
                     span_id: Some(SpanId::from_u64(1).unwrap()),
-                    flags: Some(TraceFlags::EMPTY),
+                    trace_flags: Some(TraceFlags::EMPTY),
                     state: Some(Tracestate::new_raw("a=1")),
                 },
-                Some(Active {
-                    trace_id: TraceId::from_u128(1).unwrap(),
-                    span_parent: None,
-                    span_id: SpanId::from_u64(1).unwrap(),
-                    flags: TraceFlags::EMPTY,
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::EMPTY,
+                    }),
                     state: Some(Tracestate::new_raw("a=1")),
-                }),
+                },
+            ),
+            // New trace without flags or state
+            (
+                Active::empty(),
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_id: Some(SpanId::from_u64(1).unwrap()),
+                    trace_flags: None,
+                    state: None,
+                },
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    state: None,
+                },
+            ),
+            // New trace without a trace id
+            (
+                Active::empty(),
+                Incoming {
+                    trace_id: None,
+                    span_id: Some(SpanId::from_u64(1).unwrap()),
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+                Active {
+                    ctxt: None,
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // New trace without a span id
+            (
+                Active::empty(),
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_id: None,
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+                Active {
+                    ctxt: None,
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // New trace keeps tracestate
+            (
+                Active {
+                    ctxt: None,
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_id: Some(SpanId::from_u64(1).unwrap()),
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    state: None,
+                },
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // New trace with its own tracestate
+            (
+                Active {
+                    ctxt: None,
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_id: Some(SpanId::from_u64(1).unwrap()),
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    state: Some(Tracestate::new_raw("a=2")),
+                },
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    state: Some(Tracestate::new_raw("a=2")),
+                },
+            ),
+            // Incoming without trace context
+            (
+                Active {
+                    ctxt: None,
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+                Incoming {
+                    trace_id: None,
+                    span_id: None,
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    state: None,
+                },
+                Active {
+                    ctxt: None,
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // Missing span id
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+                Incoming {
+                    trace_id: None,
+                    span_id: None,
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    state: Some(Tracestate::new_raw("a=2")),
+                },
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // Same span id
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_id: Some(SpanId::from_u64(1).unwrap()),
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    state: Some(Tracestate::new_raw("a=2")),
+                },
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
             ),
             // Sampled span over sampled trace
             (
-                Some(Active {
-                    trace_id: TraceId::from_u128(1).unwrap(),
-                    span_parent: None,
-                    span_id: SpanId::from_u64(1).unwrap(),
-                    flags: TraceFlags::SAMPLED,
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
                     state: Some(Tracestate::new_raw("a=1")),
-                }),
+                },
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
                     span_id: Some(SpanId::from_u64(2).unwrap()),
-                    flags: Some(TraceFlags::SAMPLED),
+                    trace_flags: Some(TraceFlags::SAMPLED),
                     state: Some(Tracestate::new_raw("a=2")),
                 },
-                Some(Active {
-                    trace_id: TraceId::from_u128(1).unwrap(),
-                    span_parent: Some(SpanId::from_u64(1).unwrap()),
-                    span_id: SpanId::from_u64(2).unwrap(),
-                    flags: TraceFlags::SAMPLED,
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(1).unwrap()),
+                        span_id: SpanId::from_u64(2).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
                     state: Some(Tracestate::new_raw("a=2")),
-                }),
+                },
+            ),
+            // Sampled span without state over sampled trace
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_id: Some(SpanId::from_u64(2).unwrap()),
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    state: None,
+                },
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(1).unwrap()),
+                        span_id: SpanId::from_u64(2).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // Span without flags over sampled trace
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_id: Some(SpanId::from_u64(2).unwrap()),
+                    trace_flags: None,
+                    state: None,
+                },
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(1).unwrap()),
+                        span_id: SpanId::from_u64(2).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // Sampled span from a different trace
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(2).unwrap()),
+                    span_id: Some(SpanId::from_u64(2).unwrap()),
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    state: None,
+                },
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(1).unwrap()),
+                        span_id: SpanId::from_u64(2).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // Sampled span over sampled trace
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::from_u8(0x03),
+                    }),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_id: Some(SpanId::from_u64(2).unwrap()),
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    state: None,
+                },
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(1).unwrap()),
+                        span_id: SpanId::from_u64(2).unwrap(),
+                        trace_flags: TraceFlags::from_u8(0x03),
+                    }),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // Sampled span without a trace id
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+                Incoming {
+                    trace_id: None,
+                    span_id: Some(SpanId::from_u64(2).unwrap()),
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    state: None,
+                },
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(1).unwrap()),
+                        span_id: SpanId::from_u64(2).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
             ),
             // Unsampled span over sampled trace
             (
-                Some(Active {
-                    trace_id: TraceId::from_u128(1).unwrap(),
-                    span_parent: None,
-                    span_id: SpanId::from_u64(1).unwrap(),
-                    flags: TraceFlags::SAMPLED,
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
                     state: Some(Tracestate::new_raw("a=1")),
-                }),
+                },
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
                     span_id: Some(SpanId::from_u64(2).unwrap()),
-                    flags: Some(TraceFlags::EMPTY),
+                    trace_flags: Some(TraceFlags::EMPTY),
                     state: Some(Tracestate::new_raw("a=2")),
                 },
-                Some(Active {
-                    trace_id: TraceId::from_u128(1).unwrap(),
-                    span_parent: None,
-                    span_id: SpanId::from_u64(1).unwrap(),
-                    flags: TraceFlags::SAMPLED,
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
                     state: Some(Tracestate::new_raw("a=1")),
-                }),
+                },
             ),
             // Sampled span over unsampled trace
             (
-                Some(Active {
-                    trace_id: TraceId::from_u128(1).unwrap(),
-                    span_parent: None,
-                    span_id: SpanId::from_u64(1).unwrap(),
-                    flags: TraceFlags::EMPTY,
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::EMPTY,
+                    }),
                     state: Some(Tracestate::new_raw("a=1")),
-                }),
+                },
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
                     span_id: Some(SpanId::from_u64(2).unwrap()),
-                    flags: Some(TraceFlags::SAMPLED),
+                    trace_flags: Some(TraceFlags::SAMPLED),
                     state: Some(Tracestate::new_raw("a=2")),
                 },
-                Some(Active {
-                    trace_id: TraceId::from_u128(1).unwrap(),
-                    span_parent: None,
-                    span_id: SpanId::from_u64(1).unwrap(),
-                    flags: TraceFlags::EMPTY,
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::EMPTY,
+                    }),
                     state: Some(Tracestate::new_raw("a=1")),
-                }),
+                },
+            ),
+            // Unsampled span over unsampled trace
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::EMPTY,
+                    }),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_id: Some(SpanId::from_u64(2).unwrap()),
+                    trace_flags: Some(TraceFlags::EMPTY),
+                    state: Some(Tracestate::new_raw("a=2")),
+                },
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::EMPTY,
+                    }),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // Span without flags over unsampled trace
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::EMPTY,
+                    }),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_id: Some(SpanId::from_u64(2).unwrap()),
+                    trace_flags: None,
+                    state: None,
+                },
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::EMPTY,
+                    }),
+                    state: Some(Tracestate::new_raw("a=1")),
+                },
             ),
         ] {
             assert_eq!(
                 expected,
-                join_child(current.clone(), incoming.clone()),
-                "join_child({current:?}, {incoming:?})"
+                current.clone().join_child(incoming.clone()),
+                "({current:?}).join_child({incoming:?})"
             );
         }
     }
