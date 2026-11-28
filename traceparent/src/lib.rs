@@ -563,6 +563,13 @@ impl fmt::Display for Tracestate {
 
 impl Tracestate {
     /**
+    A tracestate with no values.
+    */
+    pub const fn empty() -> Self {
+        Self::new_raw("")
+    }
+
+    /**
     Construct a new tracestate with the given value, without checking its validity.
 
     This method is not unsafe. There are no safety properties tied to the validity of tracestate values.
@@ -590,10 +597,6 @@ impl Tracestate {
     */
     pub fn new_owned_raw(value: impl Into<Box<str>>) -> Tracestate {
         Tracestate(Str::new_owned(value))
-    }
-
-    const fn empty() -> Tracestate {
-        Tracestate(Str::new(""))
     }
 
     /**
