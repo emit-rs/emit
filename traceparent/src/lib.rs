@@ -638,6 +638,7 @@ The [`emit::Ctxt::Frame`] used by [`TraceparentCtxt`].
 */
 #[derive(Debug, Clone)]
 pub struct TraceparentCtxtFrame<F = Empty> {
+    active: Active,
     inner: F,
 }
 
@@ -700,11 +701,19 @@ impl<C: Ctxt> Ctxt for TraceparentCtxt<C> {
     }
 
     fn open_root_for<E: ToEvent, P: Props>(&self, evt: E, props: P) -> Self::Frame {
-        todo!()
+        let active = join_child(&evt, &props);
+
+        let inner = self.inner.open_root_for(evt, filter_ctxt_props(props));
+
+        TraceparentCtxtFrame { active, inner }
     }
 
     fn open_push_for<E: ToEvent, P: Props>(&self, evt: E, props: P) -> Self::Frame {
-        todo!()
+        let active = join_child(&evt, &props);
+
+        let inner = self.inner.open_root_for(evt, filter_ctxt_props(props));
+
+        TraceparentCtxtFrame { active, inner }
     }
 
     fn enter(&self, frame: &mut Self::Frame) {
@@ -828,6 +837,21 @@ This method is equivalent to calling [`Traceparent::push`] and [`Tracestate::pus
 */
 pub fn push(traceparent: Traceparent, tracestate: Tracestate) -> Frame<TraceparentCtxt> {
     todo!()
+}
+
+fn join_child(evt: impl ToEvent, props: impl Props) -> Active {
+    let incoming = Incoming::from_props(evt.to_event().props().and_props(&props));
+
+    ACTIVE.with(|active| active.borrow().clone().join_child(incoming))
+}
+
+fn filter_ctxt_props(props: impl Props) -> impl Props {
+    props.filter(|k, _| match k.get() {
+        KEY_TRACE_ID => false,
+        KEY_SPAN_ID => false,
+        KEY_SPAN_PARENT => false,
+        _ => true,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
