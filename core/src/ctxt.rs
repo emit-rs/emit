@@ -130,6 +130,14 @@ impl<'a, C: Ctxt + ?Sized> Ctxt for &'a C {
         (**self).open_push(props)
     }
 
+    fn open_root_for<E: ToEvent, P: Props>(&self, evt: E, props: P) -> Self::Frame {
+        (**self).open_root_for(evt, props)
+    }
+
+    fn open_push_for<E: ToEvent, P: Props>(&self, evt: E, props: P) -> Self::Frame {
+        (**self).open_push_for(evt, props)
+    }
+
     #[allow(deprecated)]
     fn open_disabled<P: Props>(&self, props: P) -> Self::Frame {
         (**self).open_disabled(props)

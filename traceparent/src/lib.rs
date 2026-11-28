@@ -424,8 +424,6 @@ impl TraceFlags {
     */
     pub const SAMPLED: Self = TraceFlags(1);
 
-    const ALL: Self = TraceFlags(!0);
-
     /**
     Get a set of trace flags from a raw byte value.
     */
@@ -898,7 +896,7 @@ fn push_tracestate(tracestate: Tracestate) -> Frame<TraceparentCtxt> {
 }
 
 fn active_join_child(evt_props: impl Props, props: impl Props) -> Active {
-    let incoming = Incoming::from_props(evt_props.and_props(&props));
+    let incoming = Incoming::from_props(evt_props.pull(KEY_CTXT_DISCARD).unwrap_or(false), props);
 
     ACTIVE.with(|active| active.borrow().clone().join_child(incoming))
 }
@@ -1092,13 +1090,11 @@ impl Incoming {
     /**
     Pull incoming context from a set of props `P`.
     */
-    fn from_props(props: impl Props) -> Self {
-        let disregard = props.pull(KEY_CTXT_DISCARD).unwrap_or(false);
-
+    fn from_props(discard: bool, props: impl Props) -> Self {
         Incoming {
             trace_id: props.pull(KEY_TRACE_ID),
             span_id: props.pull(KEY_SPAN_ID),
-            trace_flags: if disregard {
+            trace_flags: if discard {
                 Some(TraceFlags::EMPTY)
             } else {
                 Some(TraceFlags::SAMPLED)
@@ -1173,9 +1169,10 @@ mod tests {
 
     #[test]
     fn incoming_from_props_cases() {
-        for (props, expected) in [
+        for (discard, props, expected) in [
             // Sampled span
             (
+                false,
                 OwnedProps::collect_owned(emit::props! {
                     trace_id: TraceId::from_u128(1).unwrap(),
                     span_id: SpanId::from_u64(1).unwrap(),
@@ -1189,10 +1186,10 @@ mod tests {
             ),
             // Unsampled span
             (
+                true,
                 OwnedProps::collect_owned(emit::props! {
                     trace_id: TraceId::from_u128(1).unwrap(),
                     span_id: SpanId::from_u64(1).unwrap(),
-                    ctxt_discard: true,
                 }),
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
@@ -1203,6 +1200,7 @@ mod tests {
             ),
             // Missing trace id
             (
+                false,
                 OwnedProps::collect_owned(emit::props! {
                     span_id: SpanId::from_u64(1).unwrap(),
                 }),
@@ -1215,6 +1213,7 @@ mod tests {
             ),
             // Missing span id
             (
+                false,
                 OwnedProps::collect_owned(emit::props! {
                     trace_id: TraceId::from_u128(1).unwrap(),
                 }),
@@ -1227,6 +1226,7 @@ mod tests {
             ),
             // Empty
             (
+                false,
                 OwnedProps::collect_owned(emit::props! {}),
                 Incoming {
                     trace_id: None,
@@ -1238,7 +1238,7 @@ mod tests {
         ] {
             assert_eq!(
                 expected,
-                Incoming::from_props(&props),
+                Incoming::from_props(discard, &props),
                 "Incoming::from_props({props:?})"
             );
         }
