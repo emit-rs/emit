@@ -358,6 +358,7 @@ impl Traceparent {
     Get a [`Frame`] that can set the current trace context in a scope.
 
     While the frame is active, [`Traceparent::current`] will return this traceparent.
+    This method doesn't change any active [`Tracestate`].
     */
     pub fn push(&self) -> Frame<TraceparentCtxt> {
         let traceparent = *self;
@@ -615,6 +616,7 @@ impl Tracestate {
     Get a [`Frame`] that can set the current trace state in a scope.
 
     While the frame is active, [`Tracestate::current`] will return this state.
+    This method doesn't change any active [`Traceparent`].
     */
     pub fn push(&self) -> Frame<TraceparentCtxt> {
         let tracestate = Tracestate(self.0.to_shared());
@@ -786,8 +788,14 @@ impl<S: Fn(&SpanCtxt) -> bool> Filter for TraceparentFilter<S> {
 
         // If the event is a span then run the sampler over its incoming traceparent
         if emit::kind::is_span_filter().matches(&evt) {
+            // If we're already in a trace then use its sampling decision
+            if let Some(ActiveCtxt { trace_flags, .. }) = active_current().ctxt {
+                return trace_flags.is_sampled();
+            }
+
+            // If we're starting a new trace then run the sampler
             if let Some(ref sampler) = self.sampler {
-                sampler(&evt.props().collect());
+                return sampler(&evt.props().collect());
             }
         }
 
@@ -862,34 +870,38 @@ Set the current [`Traceparent`] and [`Tracestate`].
 This method is equivalent to calling [`Traceparent::push`] and [`Tracestate::push`], but avoids some duplicate overhead.
 */
 pub fn push(traceparent: Traceparent, tracestate: Tracestate) -> Frame<TraceparentCtxt> {
+    let active = active_current();
+
     Frame::from_parts(
         TraceparentCtxt::new(Empty),
         TraceparentCtxtFrame {
-            slot: Active::from_parts(Some(traceparent), Some(tracestate)),
+            slot: active.join_from_parts(Some(traceparent), Some(tracestate)),
             inner: Empty,
         },
     )
 }
 
 fn push_traceparent(traceparent: Traceparent) -> Frame<TraceparentCtxt> {
-    let tracestate = current().1;
+    let active = active_current();
+    let tracestate = active.tracestate.clone();
 
     Frame::from_parts(
         TraceparentCtxt::new(Empty),
         TraceparentCtxtFrame {
-            slot: Active::from_parts(Some(traceparent), Some(tracestate)),
+            slot: active.join_from_parts(Some(traceparent), tracestate),
             inner: Empty,
         },
     )
 }
 
 fn push_tracestate(tracestate: Tracestate) -> Frame<TraceparentCtxt> {
-    let traceparent = current().0;
+    let active = active_current();
+    let traceparent = active.ctxt.map(|ctxt| ctxt.into_traceparent());
 
     Frame::from_parts(
         TraceparentCtxt::new(Empty),
         TraceparentCtxtFrame {
-            slot: Active::from_parts(Some(traceparent), Some(tracestate)),
+            slot: active.join_from_parts(traceparent, Some(tracestate)),
             inner: Empty,
         },
     )
@@ -923,7 +935,7 @@ fn filter_ctxt_props(props: impl Props) -> impl Props {
 #[derive(Debug, Clone, PartialEq)]
 struct Active {
     ctxt: Option<ActiveCtxt>,
-    state: Option<Tracestate>,
+    tracestate: Option<Tracestate>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -936,19 +948,17 @@ struct ActiveCtxt {
 
 impl ActiveCtxt {
     /**
-    Create an active context for the root span of a trace.
-
-    If either the trace id or span id are `None`, this method returns `None`.
-    The trace flags are defaulted to sampled if unspecified.
+    Create an active context for the child span of a trace.
     */
-    fn new_root(
+    fn new(
         trace_id: Option<TraceId>,
+        span_parent: Option<SpanId>,
         span_id: Option<SpanId>,
         trace_flags: Option<TraceFlags>,
     ) -> Option<Self> {
         Some(ActiveCtxt {
             trace_id: trace_id?,
-            span_parent: None,
+            span_parent,
             span_id: span_id?,
             trace_flags: trace_flags.unwrap_or(TraceFlags::SAMPLED),
         })
@@ -972,19 +982,6 @@ impl ActiveCtxt {
     }
 
     /**
-    Get an active context from a W3C traceparent.
-
-    The traceparent will be considered a root in the trace.
-    */
-    fn from_traceparent(traceparent: Traceparent) -> Option<Self> {
-        Self::new_root(
-            traceparent.trace_id,
-            traceparent.span_id,
-            Some(traceparent.trace_flags),
-        )
-    }
-
-    /**
     Get a W3C traceparent of the active context.
     */
     fn into_traceparent(self) -> Traceparent {
@@ -999,14 +996,58 @@ impl Active {
     const fn empty() -> Self {
         Active {
             ctxt: None,
-            state: None,
+            tracestate: None,
         }
     }
 
-    fn from_parts(traceparent: Option<Traceparent>, tracestate: Option<Tracestate>) -> Self {
+    /**
+    Join an incoming traceparent and tracestate to the active state, returning a new active state.
+
+    Unlike `join_child`, this method allows the trace id to be changed, even if there's another active already.
+    */
+    fn join_from_parts(
+        self,
+        traceparent: Option<Traceparent>,
+        tracestate: Option<Tracestate>,
+    ) -> Self {
+        // This mostly matches `join_child`, except allows traceparents for different traces
+
+        let Some(current_ctxt) = self.ctxt else {
+            // We're starting a new trace
+
+            return Active {
+                ctxt: traceparent.and_then(|traceparent| {
+                    ActiveCtxt::new(
+                        traceparent.trace_id,
+                        None,
+                        traceparent.span_id,
+                        Some(traceparent.trace_flags),
+                    )
+                }),
+                tracestate,
+            };
+        };
+
         Active {
-            ctxt: traceparent.and_then(ActiveCtxt::from_traceparent),
-            state: tracestate,
+            ctxt: traceparent.and_then(|traceparent| {
+                if Some(current_ctxt.trace_id) == traceparent.trace_id
+                    && Some(current_ctxt.span_id) == traceparent.span_id
+                {
+                    // We're in the same span
+
+                    Some(current_ctxt)
+                } else {
+                    // We're in a different span, and possibly different trace
+
+                    ActiveCtxt::new(
+                        traceparent.trace_id,
+                        None,
+                        traceparent.span_id,
+                        Some(traceparent.trace_flags),
+                    )
+                }
+            }),
+            tracestate,
         }
     }
 
@@ -1021,16 +1062,19 @@ impl Active {
         // that behaves consistently with standard `emit` features, so cases where it diverges
         // are at least easier to debug
 
+        let incoming_tracestate = incoming.tracestate.or(self.tracestate);
+
         let Some(current_ctxt) = self.ctxt else {
             // We're starting a new trace
 
             return Active {
-                ctxt: ActiveCtxt::new_root(
+                ctxt: ActiveCtxt::new(
                     incoming.trace_id,
+                    incoming.span_parent,
                     incoming.span_id,
                     incoming.trace_flags,
                 ),
-                state: incoming.state.or(self.state),
+                tracestate: incoming_tracestate,
             };
         };
 
@@ -1040,7 +1084,10 @@ impl Active {
         if current_ctxt.span_id == incoming_span_id {
             // We're in the same span
 
-            return self;
+            return Active {
+                ctxt: self.ctxt,
+                tracestate: incoming_tracestate,
+            };
         };
 
         // This is a new span for our trace
@@ -1057,12 +1104,15 @@ impl Active {
                     incoming_span_id,
                     current_ctxt.trace_flags,
                 )),
-                state: incoming.state.or(self.state),
+                tracestate: incoming_tracestate,
             };
         }
 
         // Either our context or the incoming is unsampled; pretend we never saw it
-        self
+        Active {
+            ctxt: self.ctxt,
+            tracestate: incoming_tracestate,
+        }
     }
 
     /**
@@ -1073,7 +1123,7 @@ impl Active {
             self.ctxt
                 .map(|ctxt| ctxt.into_traceparent())
                 .unwrap_or(Traceparent::empty()),
-            self.state.unwrap_or(Tracestate::empty()),
+            self.tracestate.unwrap_or(Tracestate::empty()),
         )
     }
 }
@@ -1081,9 +1131,10 @@ impl Active {
 #[derive(Debug, Clone, PartialEq)]
 struct Incoming {
     trace_id: Option<TraceId>,
+    span_parent: Option<SpanId>,
     span_id: Option<SpanId>,
     trace_flags: Option<TraceFlags>,
-    state: Option<Tracestate>,
+    tracestate: Option<Tracestate>,
 }
 
 impl Incoming {
@@ -1093,13 +1144,14 @@ impl Incoming {
     fn from_props(discard: bool, props: impl Props) -> Self {
         Incoming {
             trace_id: props.pull(KEY_TRACE_ID),
+            span_parent: props.pull(KEY_SPAN_PARENT),
             span_id: props.pull(KEY_SPAN_ID),
             trace_flags: if discard {
                 Some(TraceFlags::EMPTY)
             } else {
                 Some(TraceFlags::SAMPLED)
             },
-            state: None,
+            tracestate: None,
         }
     }
 }
@@ -1119,7 +1171,20 @@ mod tests {
     };
 
     use emit::props::OwnedProps;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        thread,
+    };
+
+    fn ctxt() -> TraceparentCtxt<ThreadLocalCtxt> {
+        TraceparentCtxt::new(ThreadLocalCtxt::new())
+    }
+
+    fn random_traceparent(trace_flags: TraceFlags) -> Traceparent {
+        let rng = RandRng::new();
+
+        Traceparent::new(TraceId::random(&rng), SpanId::random(&rng), trace_flags)
+    }
 
     #[test]
     fn traceparent_roundtrip() {
@@ -1179,9 +1244,10 @@ mod tests {
                 }),
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(1).unwrap()),
                     trace_flags: Some(TraceFlags::SAMPLED),
-                    state: None,
+                    tracestate: None,
                 },
             ),
             // Unsampled span
@@ -1193,9 +1259,10 @@ mod tests {
                 }),
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(1).unwrap()),
                     trace_flags: Some(TraceFlags::EMPTY),
-                    state: None,
+                    tracestate: None,
                 },
             ),
             // Missing trace id
@@ -1206,9 +1273,10 @@ mod tests {
                 }),
                 Incoming {
                     trace_id: None,
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(1).unwrap()),
                     trace_flags: Some(TraceFlags::SAMPLED),
-                    state: None,
+                    tracestate: None,
                 },
             ),
             // Missing span id
@@ -1219,9 +1287,10 @@ mod tests {
                 }),
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: None,
                     span_id: None,
                     trace_flags: Some(TraceFlags::SAMPLED),
-                    state: None,
+                    tracestate: None,
                 },
             ),
             // Empty
@@ -1230,9 +1299,57 @@ mod tests {
                 OwnedProps::collect_owned(emit::props! {}),
                 Incoming {
                     trace_id: None,
+                    span_parent: None,
                     span_id: None,
                     trace_flags: Some(TraceFlags::SAMPLED),
-                    state: None,
+                    tracestate: None,
+                },
+            ),
+            // Span with a parent
+            (
+                false,
+                OwnedProps::collect_owned(emit::props! {
+                    trace_id: TraceId::from_u128(1).unwrap(),
+                    span_parent: SpanId::from_u64(3).unwrap(),
+                    span_id: SpanId::from_u64(1).unwrap(),
+                }),
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: Some(SpanId::from_u64(3).unwrap()),
+                    span_id: Some(SpanId::from_u64(1).unwrap()),
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    tracestate: None,
+                },
+            ),
+            // Unsampled span with a parent
+            (
+                true,
+                OwnedProps::collect_owned(emit::props! {
+                    trace_id: TraceId::from_u128(1).unwrap(),
+                    span_parent: SpanId::from_u64(3).unwrap(),
+                    span_id: SpanId::from_u64(1).unwrap(),
+                }),
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: Some(SpanId::from_u64(3).unwrap()),
+                    span_id: Some(SpanId::from_u64(1).unwrap()),
+                    trace_flags: Some(TraceFlags::EMPTY),
+                    tracestate: None,
+                },
+            ),
+            // Parent without a span id
+            (
+                false,
+                OwnedProps::collect_owned(emit::props! {
+                    trace_id: TraceId::from_u128(1).unwrap(),
+                    span_parent: SpanId::from_u64(3).unwrap(),
+                }),
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: Some(SpanId::from_u64(3).unwrap()),
+                    span_id: None,
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    tracestate: None,
                 },
             ),
         ] {
@@ -1252,9 +1369,10 @@ mod tests {
                 Active::empty(),
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(1).unwrap()),
                     trace_flags: Some(TraceFlags::SAMPLED),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
                 Active {
                     ctxt: Some(ActiveCtxt {
@@ -1263,7 +1381,7 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
             ),
             // New unsampled trace
@@ -1271,9 +1389,10 @@ mod tests {
                 Active::empty(),
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(1).unwrap()),
                     trace_flags: Some(TraceFlags::EMPTY),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
                 Active {
                     ctxt: Some(ActiveCtxt {
@@ -1282,7 +1401,7 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::EMPTY,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
             ),
             // New trace without flags or state
@@ -1290,9 +1409,10 @@ mod tests {
                 Active::empty(),
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(1).unwrap()),
                     trace_flags: None,
-                    state: None,
+                    tracestate: None,
                 },
                 Active {
                     ctxt: Some(ActiveCtxt {
@@ -1301,7 +1421,7 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: None,
+                    tracestate: None,
                 },
             ),
             // New trace without a trace id
@@ -1309,13 +1429,14 @@ mod tests {
                 Active::empty(),
                 Incoming {
                     trace_id: None,
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(1).unwrap()),
                     trace_flags: Some(TraceFlags::SAMPLED),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
                 Active {
                     ctxt: None,
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
             ),
             // New trace without a span id
@@ -1323,26 +1444,28 @@ mod tests {
                 Active::empty(),
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: None,
                     span_id: None,
                     trace_flags: Some(TraceFlags::SAMPLED),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
                 Active {
                     ctxt: None,
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
             ),
             // New trace keeps tracestate
             (
                 Active {
                     ctxt: None,
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(1).unwrap()),
                     trace_flags: Some(TraceFlags::SAMPLED),
-                    state: None,
+                    tracestate: None,
                 },
                 Active {
                     ctxt: Some(ActiveCtxt {
@@ -1351,20 +1474,21 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
             ),
             // New trace with its own tracestate
             (
                 Active {
                     ctxt: None,
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(1).unwrap()),
                     trace_flags: Some(TraceFlags::SAMPLED),
-                    state: Some(Tracestate::new_raw("a=2")),
+                    tracestate: Some(Tracestate::new_raw("a=2")),
                 },
                 Active {
                     ctxt: Some(ActiveCtxt {
@@ -1373,24 +1497,25 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: Some(Tracestate::new_raw("a=2")),
+                    tracestate: Some(Tracestate::new_raw("a=2")),
                 },
             ),
             // Incoming without trace context
             (
                 Active {
                     ctxt: None,
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
                 Incoming {
                     trace_id: None,
+                    span_parent: None,
                     span_id: None,
                     trace_flags: Some(TraceFlags::SAMPLED),
-                    state: None,
+                    tracestate: None,
                 },
                 Active {
                     ctxt: None,
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
             ),
             // Missing span id
@@ -1402,13 +1527,14 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
                 Incoming {
                     trace_id: None,
+                    span_parent: None,
                     span_id: None,
                     trace_flags: Some(TraceFlags::SAMPLED),
-                    state: Some(Tracestate::new_raw("a=2")),
+                    tracestate: Some(Tracestate::new_raw("a=2")),
                 },
                 Active {
                     ctxt: Some(ActiveCtxt {
@@ -1417,7 +1543,7 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=2")),
                 },
             ),
             // Same span id
@@ -1429,13 +1555,14 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(1).unwrap()),
                     trace_flags: Some(TraceFlags::SAMPLED),
-                    state: Some(Tracestate::new_raw("a=2")),
+                    tracestate: Some(Tracestate::new_raw("a=2")),
                 },
                 Active {
                     ctxt: Some(ActiveCtxt {
@@ -1444,7 +1571,7 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=2")),
                 },
             ),
             // Sampled span over sampled trace
@@ -1456,13 +1583,14 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(2).unwrap()),
                     trace_flags: Some(TraceFlags::SAMPLED),
-                    state: Some(Tracestate::new_raw("a=2")),
+                    tracestate: Some(Tracestate::new_raw("a=2")),
                 },
                 Active {
                     ctxt: Some(ActiveCtxt {
@@ -1471,7 +1599,7 @@ mod tests {
                         span_id: SpanId::from_u64(2).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: Some(Tracestate::new_raw("a=2")),
+                    tracestate: Some(Tracestate::new_raw("a=2")),
                 },
             ),
             // Sampled span without state over sampled trace
@@ -1483,13 +1611,14 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(2).unwrap()),
                     trace_flags: Some(TraceFlags::SAMPLED),
-                    state: None,
+                    tracestate: None,
                 },
                 Active {
                     ctxt: Some(ActiveCtxt {
@@ -1498,7 +1627,7 @@ mod tests {
                         span_id: SpanId::from_u64(2).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
             ),
             // Span without flags over sampled trace
@@ -1510,13 +1639,14 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(2).unwrap()),
                     trace_flags: None,
-                    state: None,
+                    tracestate: None,
                 },
                 Active {
                     ctxt: Some(ActiveCtxt {
@@ -1525,7 +1655,7 @@ mod tests {
                         span_id: SpanId::from_u64(2).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
             ),
             // Sampled span from a different trace
@@ -1537,13 +1667,14 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
                 Incoming {
                     trace_id: Some(TraceId::from_u128(2).unwrap()),
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(2).unwrap()),
                     trace_flags: Some(TraceFlags::SAMPLED),
-                    state: None,
+                    tracestate: None,
                 },
                 Active {
                     ctxt: Some(ActiveCtxt {
@@ -1552,7 +1683,7 @@ mod tests {
                         span_id: SpanId::from_u64(2).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
             ),
             // Sampled span over sampled trace
@@ -1564,13 +1695,14 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::from_u8(0x03),
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(2).unwrap()),
                     trace_flags: Some(TraceFlags::SAMPLED),
-                    state: None,
+                    tracestate: None,
                 },
                 Active {
                     ctxt: Some(ActiveCtxt {
@@ -1579,7 +1711,7 @@ mod tests {
                         span_id: SpanId::from_u64(2).unwrap(),
                         trace_flags: TraceFlags::from_u8(0x03),
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
             ),
             // Sampled span without a trace id
@@ -1591,13 +1723,14 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
                 Incoming {
                     trace_id: None,
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(2).unwrap()),
                     trace_flags: Some(TraceFlags::SAMPLED),
-                    state: None,
+                    tracestate: None,
                 },
                 Active {
                     ctxt: Some(ActiveCtxt {
@@ -1606,7 +1739,7 @@ mod tests {
                         span_id: SpanId::from_u64(2).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
             ),
             // Unsampled span over sampled trace
@@ -1618,13 +1751,14 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(2).unwrap()),
                     trace_flags: Some(TraceFlags::EMPTY),
-                    state: Some(Tracestate::new_raw("a=2")),
+                    tracestate: Some(Tracestate::new_raw("a=2")),
                 },
                 Active {
                     ctxt: Some(ActiveCtxt {
@@ -1633,7 +1767,7 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::SAMPLED,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=2")),
                 },
             ),
             // Sampled span over unsampled trace
@@ -1645,13 +1779,14 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::EMPTY,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(2).unwrap()),
                     trace_flags: Some(TraceFlags::SAMPLED),
-                    state: Some(Tracestate::new_raw("a=2")),
+                    tracestate: Some(Tracestate::new_raw("a=2")),
                 },
                 Active {
                     ctxt: Some(ActiveCtxt {
@@ -1660,7 +1795,7 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::EMPTY,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=2")),
                 },
             ),
             // Unsampled span over unsampled trace
@@ -1672,13 +1807,14 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::EMPTY,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(2).unwrap()),
                     trace_flags: Some(TraceFlags::EMPTY),
-                    state: Some(Tracestate::new_raw("a=2")),
+                    tracestate: Some(Tracestate::new_raw("a=2")),
                 },
                 Active {
                     ctxt: Some(ActiveCtxt {
@@ -1687,7 +1823,7 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::EMPTY,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=2")),
                 },
             ),
             // Span without flags over unsampled trace
@@ -1699,13 +1835,14 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::EMPTY,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
                 },
                 Incoming {
                     trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: None,
                     span_id: Some(SpanId::from_u64(2).unwrap()),
                     trace_flags: None,
-                    state: None,
+                    tracestate: None,
                 },
                 Active {
                     ctxt: Some(ActiveCtxt {
@@ -1714,7 +1851,118 @@ mod tests {
                         span_id: SpanId::from_u64(1).unwrap(),
                         trace_flags: TraceFlags::EMPTY,
                     }),
-                    state: Some(Tracestate::new_raw("a=1")),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // New trace with a span parent
+            (
+                Active::empty(),
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: Some(SpanId::from_u64(3).unwrap()),
+                    span_id: Some(SpanId::from_u64(1).unwrap()),
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    tracestate: None,
+                },
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: None,
+                },
+            ),
+            // New unsampled trace with a span parent
+            (
+                Active::empty(),
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: Some(SpanId::from_u64(3).unwrap()),
+                    span_id: Some(SpanId::from_u64(1).unwrap()),
+                    trace_flags: Some(TraceFlags::EMPTY),
+                    tracestate: None,
+                },
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::EMPTY,
+                    }),
+                    tracestate: None,
+                },
+            ),
+            // New trace with a span parent but without a span id
+            (
+                Active::empty(),
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: Some(SpanId::from_u64(3).unwrap()),
+                    span_id: None,
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+                Active {
+                    ctxt: None,
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // Span parent over sampled trace is replaced by the active span
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: None,
+                },
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: Some(SpanId::from_u64(3).unwrap()),
+                    span_id: Some(SpanId::from_u64(2).unwrap()),
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    tracestate: None,
+                },
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(1).unwrap()),
+                        span_id: SpanId::from_u64(2).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: None,
+                },
+            ),
+            // Same span id with a different span parent
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: None,
+                },
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_parent: Some(SpanId::from_u64(4).unwrap()),
+                    span_id: Some(SpanId::from_u64(1).unwrap()),
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    tracestate: None,
+                },
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: None,
                 },
             ),
         ] {
@@ -1727,18 +1975,380 @@ mod tests {
     }
 
     #[test]
-    fn traceparent_set_current_sampled() {
-        let rng = RandRng::new();
+    fn join_from_parts_cases() {
+        for (current, traceparent, tracestate, expected) in [
+            // New sampled trace
+            (
+                Active::empty(),
+                Some(Traceparent::new(
+                    TraceId::from_u128(1),
+                    SpanId::from_u64(1),
+                    TraceFlags::SAMPLED,
+                )),
+                Some(Tracestate::new_raw("a=1")),
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // New unsampled trace
+            (
+                Active::empty(),
+                Some(Traceparent::new(
+                    TraceId::from_u128(1),
+                    SpanId::from_u64(1),
+                    TraceFlags::EMPTY,
+                )),
+                Some(Tracestate::new_raw("a=1")),
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::EMPTY,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // New trace without tracestate clears it
+            (
+                Active {
+                    ctxt: None,
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+                Some(Traceparent::new(
+                    TraceId::from_u128(1),
+                    SpanId::from_u64(1),
+                    TraceFlags::SAMPLED,
+                )),
+                None,
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: None,
+                },
+            ),
+            // Tracestate without a trace
+            (
+                Active::empty(),
+                None,
+                Some(Tracestate::new_raw("a=1")),
+                Active {
+                    ctxt: None,
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // Empty traceparent without a trace
+            (
+                Active::empty(),
+                Some(Traceparent::new(None, None, TraceFlags::SAMPLED)),
+                Some(Tracestate::new_raw("a=1")),
+                Active {
+                    ctxt: None,
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // Same span id
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+                Some(Traceparent::new(
+                    TraceId::from_u128(1),
+                    SpanId::from_u64(1),
+                    TraceFlags::SAMPLED,
+                )),
+                Some(Tracestate::new_raw("a=2")),
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("a=2")),
+                },
+            ),
+            // Same span id without tracestate clears it
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+                Some(Traceparent::new(
+                    TraceId::from_u128(1),
+                    SpanId::from_u64(1),
+                    TraceFlags::SAMPLED,
+                )),
+                None,
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: None,
+                },
+            ),
+            // Same span id with different flags
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+                Some(Traceparent::new(
+                    TraceId::from_u128(1),
+                    SpanId::from_u64(1),
+                    TraceFlags::EMPTY,
+                )),
+                Some(Tracestate::new_raw("a=1")),
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // Different span id in the same trace
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+                Some(Traceparent::new(
+                    TraceId::from_u128(1),
+                    SpanId::from_u64(2),
+                    TraceFlags::SAMPLED,
+                )),
+                Some(Tracestate::new_raw("a=1")),
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(2).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // Same span id in a different trace
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+                Some(Traceparent::new(
+                    TraceId::from_u128(2),
+                    SpanId::from_u64(1),
+                    TraceFlags::SAMPLED,
+                )),
+                Some(Tracestate::new_raw("a=2")),
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(2).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("a=2")),
+                },
+            ),
+            // Unsampled span over sampled trace
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+                Some(Traceparent::new(
+                    TraceId::from_u128(2),
+                    SpanId::from_u64(2),
+                    TraceFlags::EMPTY,
+                )),
+                Some(Tracestate::new_raw("a=1")),
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(2).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(2).unwrap(),
+                        trace_flags: TraceFlags::EMPTY,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // Sampled span over unsampled trace
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::EMPTY,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+                Some(Traceparent::new(
+                    TraceId::from_u128(2),
+                    SpanId::from_u64(2),
+                    TraceFlags::SAMPLED,
+                )),
+                Some(Tracestate::new_raw("a=1")),
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(2).unwrap(),
+                        span_parent: None,
+                        span_id: SpanId::from_u64(2).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // No traceparent over active trace clears it
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+                None,
+                Some(Tracestate::new_raw("a=2")),
+                Active {
+                    ctxt: None,
+                    tracestate: Some(Tracestate::new_raw("a=2")),
+                },
+            ),
+            // Empty tracestate over active tracestate
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+                Some(Traceparent::new(
+                    TraceId::from_u128(1),
+                    SpanId::from_u64(1),
+                    TraceFlags::SAMPLED,
+                )),
+                Some(Tracestate::new_raw("")),
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("")),
+                },
+            ),
+            // Traceparent without a span id over active trace clears it
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+                Some(Traceparent::new(
+                    TraceId::from_u128(2),
+                    None,
+                    TraceFlags::SAMPLED,
+                )),
+                Some(Tracestate::new_raw("a=1")),
+                Active {
+                    ctxt: None,
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+            ),
+            // Empty traceparent over active trace clears it
+            (
+                Active {
+                    ctxt: Some(ActiveCtxt {
+                        trace_id: TraceId::from_u128(1).unwrap(),
+                        span_parent: Some(SpanId::from_u64(3).unwrap()),
+                        span_id: SpanId::from_u64(1).unwrap(),
+                        trace_flags: TraceFlags::SAMPLED,
+                    }),
+                    tracestate: Some(Tracestate::new_raw("a=1")),
+                },
+                Some(Traceparent::new(None, None, TraceFlags::SAMPLED)),
+                Some(Tracestate::new_raw("")),
+                Active {
+                    ctxt: None,
+                    tracestate: Some(Tracestate::new_raw("")),
+                },
+            ),
+        ] {
+            assert_eq!(
+                expected,
+                current
+                    .clone()
+                    .join_from_parts(traceparent.clone(), tracestate.clone()),
+                "({current:?}).join_from_parts({traceparent:?}, {tracestate:?})"
+            );
+        }
+    }
 
+    #[test]
+    fn traceparent_set_current_sampled() {
         assert_eq!(None, Traceparent::current().trace_id());
         assert_eq!(None, Traceparent::current().span_id());
         assert_eq!(TraceFlags::SAMPLED, *Traceparent::current().trace_flags());
 
-        let traceparent = Traceparent::new(
-            TraceId::random(&rng),
-            SpanId::random(&rng),
-            TraceFlags::SAMPLED,
-        );
+        let traceparent = random_traceparent(TraceFlags::SAMPLED);
 
         let frame = traceparent.push();
 
@@ -1764,13 +2374,7 @@ mod tests {
 
     #[test]
     fn traceparent_set_current_unsampled() {
-        let rng = RandRng::new();
-
-        let traceparent = Traceparent::new(
-            TraceId::random(&rng),
-            SpanId::random(&rng),
-            TraceFlags::EMPTY,
-        );
+        let traceparent = random_traceparent(TraceFlags::EMPTY);
 
         traceparent.push().call(|| {
             // The `emit` context should be empty because the active traceparent is unsampled
@@ -1787,7 +2391,7 @@ mod tests {
     #[test]
     fn traceparent_ctxt() {
         let rng = RandRng::new();
-        let ctxt = TraceparentCtxt::new(ThreadLocalCtxt::new());
+        let ctxt = ctxt();
 
         let span_ctxt_1 = SpanCtxt::current(&ctxt).new_child(&rng);
 
@@ -1827,7 +2431,7 @@ mod tests {
     #[test]
     fn traceparent_ctxt_ignores_invalid_parent() {
         let rng = RandRng::new();
-        let ctxt = TraceparentCtxt::new(ThreadLocalCtxt::new());
+        let ctxt = ctxt();
 
         Traceparent::new(None, None, TraceFlags::EMPTY)
             .push()
@@ -1845,7 +2449,7 @@ mod tests {
     #[test]
     fn traceparent_ctxt_ignores_mismatched_trace_ids() {
         let rng = RandRng::new();
-        let ctxt = TraceparentCtxt::new(ThreadLocalCtxt::new());
+        let ctxt = ctxt();
 
         let span_ctxt_1 = SpanCtxt::current(&ctxt).new_child(&rng);
 
@@ -1888,17 +2492,11 @@ mod tests {
     #[test]
     #[cfg(not(target_os = "wasi"))]
     fn traceparent_across_threads() {
-        let rng = RandRng::new();
-
-        let traceparent = Traceparent::new(
-            TraceId::random(&rng),
-            SpanId::random(&rng),
-            TraceFlags::SAMPLED,
-        );
+        let traceparent = random_traceparent(TraceFlags::SAMPLED);
 
         let frame = traceparent.push();
 
-        std::thread::spawn(move || {
+        thread::spawn(move || {
             frame.call(|| {
                 let current = Traceparent::current();
 
@@ -1912,17 +2510,11 @@ mod tests {
     #[test]
     #[cfg(not(target_os = "wasi"))]
     fn traceparent_unsampled_across_threads() {
-        let rng = RandRng::new();
-
-        let traceparent = Traceparent::new(
-            TraceId::random(&rng),
-            SpanId::random(&rng),
-            TraceFlags::EMPTY,
-        );
+        let traceparent = random_traceparent(TraceFlags::EMPTY);
 
         let frame = traceparent.push();
 
-        std::thread::spawn(move || {
+        thread::spawn(move || {
             frame.call(|| {
                 let current = Traceparent::current();
 
@@ -1937,11 +2529,11 @@ mod tests {
     #[cfg(not(target_os = "wasi"))]
     fn traceparent_ctxt_across_threads() {
         let rng = RandRng::new();
-        let ctxt = TraceparentCtxt::new(ThreadLocalCtxt::new());
+        let ctxt = ctxt();
 
         let span_ctxt = SpanCtxt::current(&ctxt).new_child(&rng).push(ctxt.clone());
 
-        std::thread::spawn(move || {
+        thread::spawn(move || {
             span_ctxt.call(|| {
                 let traceparent = Traceparent::current();
                 let span_ctxt = SpanCtxt::current(&ctxt);
@@ -1959,19 +2551,14 @@ mod tests {
     #[cfg(not(target_os = "wasi"))]
     fn traceparent_unsampled_ctxt_across_threads() {
         let rng = RandRng::new();
-        let ctxt = TraceparentCtxt::new(ThreadLocalCtxt::new());
+        let ctxt = ctxt();
 
-        let frame = Traceparent::new(
-            TraceId::random(&rng),
-            SpanId::random(&rng),
-            TraceFlags::EMPTY,
-        )
-        .push();
+        let frame = random_traceparent(TraceFlags::EMPTY).push();
 
         frame.call(|| {
             let span_ctxt = SpanCtxt::current(&ctxt).new_child(&rng).push(ctxt.clone());
 
-            std::thread::spawn(move || {
+            thread::spawn(move || {
                 span_ctxt.call(|| {
                     let traceparent = Traceparent::current();
                     let span_ctxt = SpanCtxt::current(&ctxt);
@@ -2129,5 +2716,313 @@ mod tests {
     fn in_trace_filter_includes_or_excludes_untraced_events() {
         assert!(in_sampled_trace_filter(true).matches(emit::evt!("event")));
         assert!(!in_sampled_trace_filter(false).matches(emit::evt!("event")));
+    }
+
+    #[test]
+    fn push_span_ctxt_keeps_span_parent() {
+        let rng = RandRng::new();
+        let ctxt = ctxt();
+
+        let span_ctxt = SpanCtxt::new_root(&rng).new_child(&rng);
+        assert!(span_ctxt.span_parent().is_some());
+
+        span_ctxt.push(&ctxt).call(|| {
+            assert_eq!(span_ctxt, SpanCtxt::current(&ctxt));
+        });
+    }
+
+    #[test]
+    #[cfg(not(target_os = "wasi"))]
+    fn push_span_ctxt_keeps_span_parent_across_threads() {
+        let rng = RandRng::new();
+        let ctxt = ctxt();
+
+        SpanCtxt::new_root(&rng).push(&ctxt).call(|| {
+            let span_ctxt = SpanCtxt::current(&ctxt).new_child(&rng);
+
+            thread::spawn(move || {
+                span_ctxt.push(&ctxt).call(|| {
+                    assert_eq!(span_ctxt, SpanCtxt::current(&ctxt));
+
+                    let traceparent = Traceparent::current();
+
+                    assert_eq!(span_ctxt.trace_id(), traceparent.trace_id());
+                    assert_eq!(span_ctxt.span_id(), traceparent.span_id());
+                });
+            })
+            .join()
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn repush_current_traceparent_does_not_self_parent() {
+        let rng = RandRng::new();
+        let ctxt = ctxt();
+
+        SpanCtxt::new_root(&rng).push(&ctxt).call(|| {
+            SpanCtxt::current(&ctxt)
+                .new_child(&rng)
+                .push(&ctxt)
+                .call(|| {
+                    let expected = SpanCtxt::current(&ctxt);
+
+                    assert!(expected.span_parent().is_some());
+
+                    Traceparent::current().push().call(|| {
+                        let actual = SpanCtxt::current(&ctxt);
+
+                        assert_ne!(actual.span_id(), actual.span_parent());
+                        assert_eq!(expected, actual);
+                    });
+
+                    let (traceparent, tracestate) = current();
+
+                    push(traceparent, tracestate).call(|| {
+                        let actual = SpanCtxt::current(&ctxt);
+
+                        assert_ne!(actual.span_id(), actual.span_parent());
+                        assert_eq!(expected, actual);
+                    });
+                });
+        });
+    }
+
+    #[test]
+    fn filtered_frame_keeps_traceparent() {
+        let ctxt = ctxt();
+
+        let traceparent = random_traceparent(TraceFlags::SAMPLED);
+        let tracestate = Tracestate::new_raw("a=1");
+
+        push(traceparent, tracestate.clone()).call(|| {
+            Frame::push(&ctxt, ("user", 1)).call(|| {
+                let expected = SpanCtxt::current(&ctxt);
+
+                Frame::filtered(&ctxt, |k, _| k != "user").call(|| {
+                    assert_eq!(expected, SpanCtxt::current(&ctxt));
+
+                    assert_eq!(traceparent, Traceparent::current());
+                    assert_eq!(tracestate, Tracestate::current());
+                });
+            });
+        });
+    }
+
+    #[test]
+    fn filtered_frame_keeps_unsampled_traceparent() {
+        let ctxt = ctxt();
+
+        let traceparent = random_traceparent(TraceFlags::EMPTY);
+
+        traceparent.push().call(|| {
+            Frame::push(&ctxt, ("user", 1)).call(|| {
+                Frame::filtered(&ctxt, |k, _| k != "user").call(|| {
+                    assert_eq!(traceparent, Traceparent::current());
+
+                    assert!(!in_sampled_trace_filter(true).matches(emit::evt!("event")));
+                });
+            });
+        });
+    }
+
+    #[test]
+    fn tracestate_without_traceparent_propagates_into_spans() {
+        let rng = RandRng::new();
+        let ctxt = ctxt();
+
+        let tracestate = Tracestate::new_raw("a=1");
+
+        tracestate.push().call(|| {
+            SpanCtxt::current(&ctxt)
+                .new_child(&rng)
+                .push(&ctxt)
+                .call(|| {
+                    assert_eq!(tracestate, Tracestate::current());
+                });
+        });
+    }
+
+    #[test]
+    fn tracestate_with_traceparent_propagates_into_spans() {
+        let rng = RandRng::new();
+        let ctxt = ctxt();
+
+        let traceparent = random_traceparent(TraceFlags::SAMPLED);
+        let tracestate = Tracestate::new_raw("a=1");
+
+        push(traceparent, tracestate.clone()).call(|| {
+            let span_ctxt = SpanCtxt::current(&ctxt).new_child(&rng);
+
+            span_ctxt.push(&ctxt).call(|| {
+                assert_eq!(tracestate, Tracestate::current());
+
+                let current = SpanCtxt::current(&ctxt);
+
+                assert_eq!(traceparent.trace_id(), current.trace_id());
+                assert_eq!(traceparent.span_id(), current.span_parent());
+                assert_eq!(span_ctxt.span_id(), current.span_id());
+            });
+        });
+    }
+
+    #[test]
+    fn disabled_span_in_sampled_trace_does_not_unsample_children() {
+        static SPANS: AtomicUsize = AtomicUsize::new(0);
+
+        static RT: Runtime<
+            emitter::FromFn,
+            And<filter::FromFn, TraceparentFilter>,
+            TraceparentCtxt<ThreadLocalCtxt>,
+            SystemClock,
+            RandRng,
+        > = Runtime::build(
+            emitter::FromFn::new(|evt| {
+                if evt.props().pull("evt_kind") == Some(emit::Kind::Span) {
+                    SPANS.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+            And::new(
+                filter::FromFn::new(|evt| evt.mdl() != emit::path!("noisy")),
+                TraceparentFilter::new(),
+            ),
+            TraceparentCtxt::new(ThreadLocalCtxt::shared()),
+            SystemClock::new(),
+            RandRng::new(),
+        );
+
+        #[emit::span(rt: RT, mdl: emit::path!("app"), "outer")]
+        fn outer() {
+            let outer = SpanCtxt::current(RT.ctxt());
+
+            noisy(outer);
+        }
+
+        #[emit::span(rt: RT, mdl: emit::path!("noisy"), "noisy")]
+        fn noisy(outer: SpanCtxt) {
+            let current = SpanCtxt::current(RT.ctxt());
+
+            assert_eq!(outer.trace_id(), current.trace_id());
+            assert!(Traceparent::current().is_sampled());
+
+            inner(outer);
+        }
+
+        #[emit::span(rt: RT, mdl: emit::path!("app"), "inner")]
+        fn inner(outer: SpanCtxt) {
+            let current = SpanCtxt::current(RT.ctxt());
+
+            assert_eq!(outer.trace_id(), current.trace_id());
+            assert_eq!(outer.span_id(), current.span_parent());
+
+            let traceparent = Traceparent::current();
+
+            assert!(traceparent.is_sampled());
+            assert_eq!(current.trace_id(), traceparent.trace_id());
+            assert_eq!(current.span_id(), traceparent.span_id());
+        }
+
+        outer();
+
+        // `outer` and `inner` are emitted, `noisy` is filtered out
+        assert_eq!(2, SPANS.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn empty_root_frame_keeps_span_ctxt() {
+        let rng = RandRng::new();
+        let ctxt = ctxt();
+
+        let tracestate = Tracestate::new_raw("a=1");
+
+        tracestate.push().call(|| {
+            SpanCtxt::new_root(&rng).push(&ctxt).call(|| {
+                Frame::push(&ctxt, ("user", 1)).call(|| {
+                    let expected_span_ctxt = SpanCtxt::current(&ctxt);
+                    let expected_traceparent = Traceparent::current();
+
+                    Frame::root(&ctxt, Empty).call(|| {
+                        assert_eq!(expected_span_ctxt, SpanCtxt::current(&ctxt));
+                        assert_eq!(expected_traceparent, Traceparent::current());
+                        assert_eq!(tracestate, Tracestate::current());
+
+                        assert_eq!(
+                            None,
+                            ctxt.with_current(|props| props.pull::<i32, _>("user"))
+                        );
+                    });
+                });
+            });
+        });
+    }
+
+    #[test]
+    fn push_empty_traceparent_clears_span_ctxt() {
+        let rng = RandRng::new();
+        let ctxt = ctxt();
+
+        SpanCtxt::new_root(&rng).push(&ctxt).call(|| {
+            let empty = Traceparent::new(None, None, TraceFlags::SAMPLED);
+
+            push(empty, Tracestate::new_raw("")).call(|| {
+                assert_eq!(SpanCtxt::empty(), SpanCtxt::current(&ctxt));
+                assert_eq!(empty, Traceparent::current());
+                assert_eq!("", Tracestate::current().get());
+            });
+        });
+    }
+
+    #[test]
+    fn push_tracestate_keeps_span_ctxt() {
+        let rng = RandRng::new();
+        let ctxt = ctxt();
+
+        let tracestate = Tracestate::new_raw("a=1");
+
+        SpanCtxt::new_root(&rng).push(&ctxt).call(|| {
+            SpanCtxt::current(&ctxt)
+                .new_child(&rng)
+                .push(&ctxt)
+                .call(|| {
+                    let expected_span_ctxt = SpanCtxt::current(&ctxt);
+                    let expected_traceparent = Traceparent::current();
+
+                    assert!(expected_span_ctxt.span_parent().is_some());
+
+                    tracestate.push().call(|| {
+                        assert_eq!(expected_span_ctxt, SpanCtxt::current(&ctxt));
+                        assert_eq!(expected_traceparent, Traceparent::current());
+                        assert_eq!(tracestate, Tracestate::current());
+                    });
+                });
+        });
+    }
+
+    #[test]
+    fn push_traceparent_keeps_tracestate() {
+        let ctxt = ctxt();
+
+        let tracestate = Tracestate::new_raw("a=1");
+
+        tracestate.push().call(|| {
+            let traceparent = random_traceparent(TraceFlags::SAMPLED);
+
+            traceparent.push().call(|| {
+                assert_eq!(traceparent, Traceparent::current());
+                assert_eq!(tracestate, Tracestate::current());
+
+                let current = SpanCtxt::current(&ctxt);
+                assert_eq!(traceparent.trace_id(), current.trace_id());
+                assert_eq!(traceparent.span_id(), current.span_id());
+
+                // Pushing a different traceparent within it should also keep the tracestate
+                let traceparent = random_traceparent(TraceFlags::SAMPLED);
+
+                traceparent.push().call(|| {
+                    assert_eq!(traceparent, Traceparent::current());
+                    assert_eq!(tracestate, Tracestate::current());
+                });
+            });
+        });
     }
 }
