@@ -105,6 +105,7 @@ use std::{
     str::{self, FromStr},
 };
 
+use emit::well_known::KEY_CTXT_DISCARD;
 use emit::{
     Ctxt, Empty, Filter, Frame, Props, Str, Value,
     event::ToEvent,
@@ -844,6 +845,12 @@ struct ActiveCtxt {
 }
 
 impl ActiveCtxt {
+    /**
+    Create an active context for the root span of a trace.
+
+    If either the trace id or span id are `None`, this method returns `None`.
+    The trace flags are defaulted to sampled if unspecified.
+    */
     fn new_root(
         trace_id: Option<TraceId>,
         span_id: Option<SpanId>,
@@ -857,6 +864,9 @@ impl ActiveCtxt {
         })
     }
 
+    /**
+    Create an active context for the child span of a trace.
+    */
     fn new_child(
         trace_id: TraceId,
         span_parent: SpanId,
@@ -871,12 +881,18 @@ impl ActiveCtxt {
         }
     }
 
+    /**
+    Get a W3C traceparent of the active context.
+    */
     fn into_traceparent(self) -> Traceparent {
         Traceparent::new(Some(self.trace_id), Some(self.span_id), self.trace_flags)
     }
 }
 
 impl Active {
+    /**
+    The default state with no traceparent or tracestate.
+    */
     const fn empty() -> Self {
         Active {
             ctxt: None,
@@ -884,6 +900,11 @@ impl Active {
         }
     }
 
+    /**
+    Join incoming state into the active state, returning a new active state.
+
+    State only changes when the span id does, and any incoming state that conflicts with what's already active is ignored.
+    */
     fn join_child(self, incoming: Incoming) -> Active {
         // The logic here is intentionally simplistic and ignores edge cases around attempting
         // to join spans from different traces together. The goal is to have a simple set of rules
@@ -934,6 +955,9 @@ impl Active {
         self
     }
 
+    /**
+    Convert the active state into a W3C traceparent and tracestate.
+    */
     fn into_parts(self) -> (Traceparent, Tracestate) {
         (
             self.ctxt
@@ -944,7 +968,7 @@ impl Active {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Incoming {
     trace_id: Option<TraceId>,
     span_id: Option<SpanId>,
@@ -953,7 +977,12 @@ struct Incoming {
 }
 
 impl Incoming {
-    fn from_props(props: impl Props, disregard: bool) -> Self {
+    /**
+    Pull incoming context from a set of props `P`.
+    */
+    fn from_props(props: impl Props) -> Self {
+        let disregard = props.pull(KEY_CTXT_DISCARD).unwrap_or(false);
+
         Incoming {
             trace_id: props.pull(KEY_TRACE_ID),
             span_id: props.pull(KEY_SPAN_ID),
@@ -981,6 +1010,7 @@ mod tests {
         runtime::Runtime,
     };
 
+    use emit::props::OwnedProps;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -1026,6 +1056,79 @@ mod tests {
             "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0x",
         ] {
             assert!(Traceparent::try_from_str(case).is_err());
+        }
+    }
+
+    #[test]
+    fn incoming_from_props_cases() {
+        for (props, expected) in [
+            // Sampled span
+            (
+                OwnedProps::collect_owned(emit::props! {
+                    trace_id: TraceId::from_u128(1).unwrap(),
+                    span_id: SpanId::from_u64(1).unwrap(),
+                }),
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_id: Some(SpanId::from_u64(1).unwrap()),
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    state: None,
+                },
+            ),
+            // Unsampled span
+            (
+                OwnedProps::collect_owned(emit::props! {
+                    trace_id: TraceId::from_u128(1).unwrap(),
+                    span_id: SpanId::from_u64(1).unwrap(),
+                    ctxt_discard: true,
+                }),
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_id: Some(SpanId::from_u64(1).unwrap()),
+                    trace_flags: Some(TraceFlags::EMPTY),
+                    state: None,
+                },
+            ),
+            // Missing trace id
+            (
+                OwnedProps::collect_owned(emit::props! {
+                    span_id: SpanId::from_u64(1).unwrap(),
+                }),
+                Incoming {
+                    trace_id: None,
+                    span_id: Some(SpanId::from_u64(1).unwrap()),
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    state: None,
+                },
+            ),
+            // Missing span id
+            (
+                OwnedProps::collect_owned(emit::props! {
+                    trace_id: TraceId::from_u128(1).unwrap(),
+                }),
+                Incoming {
+                    trace_id: Some(TraceId::from_u128(1).unwrap()),
+                    span_id: None,
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    state: None,
+                },
+            ),
+            // Empty
+            (
+                OwnedProps::collect_owned(emit::props! {}),
+                Incoming {
+                    trace_id: None,
+                    span_id: None,
+                    trace_flags: Some(TraceFlags::SAMPLED),
+                    state: None,
+                },
+            ),
+        ] {
+            assert_eq!(
+                expected,
+                Incoming::from_props(&props),
+                "Incoming::from_props({props:?})"
+            );
         }
     }
 

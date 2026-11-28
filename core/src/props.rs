@@ -487,7 +487,7 @@ mod alloc_support {
 
     use core::{cell::UnsafeCell, cmp, mem, ptr};
 
-    use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
+    use alloc::{boxed::Box, collections::BTreeMap, fmt, sync::Arc, vec::Vec};
 
     /**
     A set of owned [`Props`].
@@ -538,6 +538,21 @@ mod alloc_support {
                     // No special drop handling is needed for `Arc`
                 }
             }
+        }
+    }
+
+    impl fmt::Debug for OwnedProps {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let mut f = f.debug_map();
+
+            let _ = self.for_each(|kv| {
+                f.key(&kv.key);
+                f.value(&kv.value);
+
+                ControlFlow::Continue(())
+            });
+
+            f.finish()
         }
     }
 
