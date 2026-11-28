@@ -37,6 +37,7 @@ use emit_core::{
 #[cfg(feature = "alloc")]
 use emit_core::well_known::KEY_SPAN_LINKS;
 
+pub use self::completion::Completion;
 use crate::{Frame, Timer, kind::Kind, level::Level};
 use core::{
     fmt, mem,
@@ -44,8 +45,7 @@ use core::{
     ops::ControlFlow,
     str::{self, FromStr},
 };
-
-pub use self::completion::Completion;
+use emit_core::props::FromProps;
 
 /**
 A [W3C Trace Id](https://www.w3.org/TR/trace-context/#trace-id).
@@ -775,13 +775,7 @@ impl SpanCtxt {
     This method will pull the [`TraceId`] from [`KEY_TRACE_ID`], the `SpanId` from [`KEY_SPAN_ID`], and the parent [`SpanId`] from [`KEY_SPAN_PARENT`].
     */
     pub fn current(ctxt: impl Ctxt) -> Self {
-        ctxt.with_current(|current| {
-            SpanCtxt::new(
-                current.pull::<TraceId, _>(KEY_TRACE_ID),
-                current.pull::<SpanId, _>(KEY_SPAN_PARENT),
-                current.pull::<SpanId, _>(KEY_SPAN_ID),
-            )
-        })
+        ctxt.with_current(|current| current.collect())
     }
 
     /**
@@ -848,6 +842,16 @@ impl Props for SpanCtxt {
         }
 
         ControlFlow::Continue(())
+    }
+}
+
+impl<'kv> FromProps<'kv> for SpanCtxt {
+    fn from_props<P: Props + ?Sized>(props: &'kv P) -> Self {
+        SpanCtxt::new(
+            props.pull::<TraceId, _>(KEY_TRACE_ID),
+            props.pull::<SpanId, _>(KEY_SPAN_PARENT),
+            props.pull::<SpanId, _>(KEY_SPAN_ID),
+        )
     }
 }
 

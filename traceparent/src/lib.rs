@@ -105,6 +105,8 @@ use std::{
     str::{self, FromStr},
 };
 
+use emit::str::ToStr;
+use emit::value::ToValue;
 use emit::well_known::KEY_CTXT_DISCARD;
 use emit::{
     Ctxt, Empty, Filter, Frame, Props, Str, Value,
@@ -349,7 +351,7 @@ impl Traceparent {
     It won't pick up values in [`emit::span::SpanCtxt`].
     */
     pub fn current() -> Self {
-        todo!()
+        current_traceparent()
     }
 
     /**
@@ -360,7 +362,7 @@ impl Traceparent {
     pub fn push(&self) -> Frame<TraceparentCtxt> {
         let traceparent = *self;
 
-        todo!()
+        push_traceparent(traceparent)
     }
 
     /**
@@ -608,7 +610,7 @@ impl Tracestate {
     If no context has been set, this method will return an empty value.
     */
     pub fn current() -> Self {
-        todo!()
+        current_tracestate()
     }
 
     /**
@@ -619,7 +621,7 @@ impl Tracestate {
     pub fn push(&self) -> Frame<TraceparentCtxt> {
         let tracestate = Tracestate(self.0.to_shared());
 
-        todo!()
+        push_tracestate(tracestate)
     }
 }
 
@@ -638,7 +640,7 @@ The [`emit::Ctxt::Frame`] used by [`TraceparentCtxt`].
 */
 #[derive(Debug, Clone)]
 pub struct TraceparentCtxtFrame<F = Empty> {
-    active: Active,
+    slot: Active,
     inner: F,
 }
 
@@ -647,7 +649,7 @@ The [`emit::Ctxt::Current`] used by [`TraceparentCtxt`].
 */
 pub struct TraceparentCtxtProps<P: ?Sized> {
     inner: *const P,
-    ctxt: SpanCtxt,
+    active: Active,
 }
 
 impl<P: Props + ?Sized> Props for TraceparentCtxtProps<P> {
@@ -655,7 +657,19 @@ impl<P: Props + ?Sized> Props for TraceparentCtxtProps<P> {
         &'kv self,
         mut for_each: F,
     ) -> ControlFlow<()> {
-        self.ctxt.for_each(&mut for_each)?;
+        if let Some(ActiveCtxt {
+            ref trace_id,
+            ref span_parent,
+            ref span_id,
+            trace_flags,
+        }) = self.active.ctxt
+        {
+            if trace_flags.is_sampled() {
+                for_each(KEY_TRACE_ID.to_str(), trace_id.to_value())?;
+                for_each(KEY_SPAN_PARENT.to_str(), span_parent.to_value())?;
+                for_each(KEY_SPAN_ID.to_str(), span_id.to_value())?;
+            }
+        }
 
         // SAFETY: This type is only exposed for arbitrarily short (`for<'a>`) lifetimes
         // so inner it's guaranteed to be valid for `'kv`, which must be shorter than its
@@ -680,11 +694,9 @@ impl<C: Ctxt> Ctxt for TraceparentCtxt<C> {
     fn with_current<R, F: FnOnce(&Self::Current) -> R>(&self, with: F) -> R {
         // Get the current traceparent and use it as the span context
         // if it's sampled
-        let ctxt = todo!();
-
         self.inner.with_current(|props| {
             let props = TraceparentCtxtProps {
-                ctxt,
+                active: active_current(),
                 inner: props as *const C::Current,
             };
 
@@ -693,43 +705,45 @@ impl<C: Ctxt> Ctxt for TraceparentCtxt<C> {
     }
 
     fn open_root<P: Props>(&self, props: P) -> Self::Frame {
-        todo!()
+        let slot = active_join_child(Empty, &props);
+        let inner = self.inner.open_root(filter_ctxt_props(props));
+
+        TraceparentCtxtFrame { slot, inner }
     }
 
     fn open_push<P: Props>(&self, props: P) -> Self::Frame {
-        todo!()
+        let slot = active_join_child(Empty, &props);
+        let inner = self.inner.open_push(filter_ctxt_props(props));
+
+        TraceparentCtxtFrame { slot, inner }
     }
 
     fn open_root_for<E: ToEvent, P: Props>(&self, evt: E, props: P) -> Self::Frame {
-        let active = join_child(&evt, &props);
-
+        let slot = active_join_child(evt.to_event().props(), &props);
         let inner = self.inner.open_root_for(evt, filter_ctxt_props(props));
 
-        TraceparentCtxtFrame { active, inner }
+        TraceparentCtxtFrame { slot, inner }
     }
 
     fn open_push_for<E: ToEvent, P: Props>(&self, evt: E, props: P) -> Self::Frame {
-        let active = join_child(&evt, &props);
+        let slot = active_join_child(evt.to_event().props(), &props);
+        let inner = self.inner.open_push_for(evt, filter_ctxt_props(props));
 
-        let inner = self.inner.open_root_for(evt, filter_ctxt_props(props));
-
-        TraceparentCtxtFrame { active, inner }
+        TraceparentCtxtFrame { slot, inner }
     }
 
     fn enter(&self, frame: &mut Self::Frame) {
-        todo!();
-
-        self.inner.enter(&mut frame.inner)
+        active_swap(&mut frame.slot);
+        self.inner.enter(&mut frame.inner);
     }
 
     fn exit(&self, frame: &mut Self::Frame) {
-        todo!();
-
-        self.inner.exit(&mut frame.inner)
+        self.inner.exit(&mut frame.inner);
+        active_swap(&mut frame.slot);
     }
 
     fn close(&self, frame: Self::Frame) {
-        self.inner.close(frame.inner)
+        self.inner.close(frame.inner);
     }
 }
 
@@ -774,7 +788,9 @@ impl<S: Fn(&SpanCtxt) -> bool> Filter for TraceparentFilter<S> {
 
         // If the event is a span then run the sampler over its incoming traceparent
         if emit::kind::is_span_filter().matches(&evt) {
-            todo!()
+            if let Some(ref sampler) = self.sampler {
+                sampler(&evt.props().collect());
+            }
         }
 
         // If the event is not a span then include it
@@ -791,7 +807,11 @@ pub struct InSampledTraceFilter {
 
 impl Filter for InSampledTraceFilter {
     fn matches<E: ToEvent>(&self, _: E) -> bool {
-        todo!()
+        let Some(ActiveCtxt { trace_flags, .. }) = active_current().ctxt else {
+            return self.match_events_outside_traces;
+        };
+
+        trace_flags.is_sampled()
     }
 }
 
@@ -827,7 +847,15 @@ Get the current [`Traceparent`] and [`Tracestate`].
 This method is equivalent to calling [`Traceparent::current`] and [`Tracestate::current`], but avoids some duplicate overhead.
 */
 pub fn current() -> (Traceparent, Tracestate) {
-    todo!()
+    ACTIVE.with(|active| active.borrow().clone().into_parts())
+}
+
+fn current_traceparent() -> Traceparent {
+    current().0
+}
+
+fn current_tracestate() -> Tracestate {
+    current().1
 }
 
 /**
@@ -836,13 +864,53 @@ Set the current [`Traceparent`] and [`Tracestate`].
 This method is equivalent to calling [`Traceparent::push`] and [`Tracestate::push`], but avoids some duplicate overhead.
 */
 pub fn push(traceparent: Traceparent, tracestate: Tracestate) -> Frame<TraceparentCtxt> {
-    todo!()
+    Frame::from_parts(
+        TraceparentCtxt::new(Empty),
+        TraceparentCtxtFrame {
+            slot: Active::from_parts(Some(traceparent), Some(tracestate)),
+            inner: Empty,
+        },
+    )
 }
 
-fn join_child(evt: impl ToEvent, props: impl Props) -> Active {
-    let incoming = Incoming::from_props(evt.to_event().props().and_props(&props));
+fn push_traceparent(traceparent: Traceparent) -> Frame<TraceparentCtxt> {
+    let tracestate = current().1;
+
+    Frame::from_parts(
+        TraceparentCtxt::new(Empty),
+        TraceparentCtxtFrame {
+            slot: Active::from_parts(Some(traceparent), Some(tracestate)),
+            inner: Empty,
+        },
+    )
+}
+
+fn push_tracestate(tracestate: Tracestate) -> Frame<TraceparentCtxt> {
+    let traceparent = current().0;
+
+    Frame::from_parts(
+        TraceparentCtxt::new(Empty),
+        TraceparentCtxtFrame {
+            slot: Active::from_parts(Some(traceparent), Some(tracestate)),
+            inner: Empty,
+        },
+    )
+}
+
+fn active_join_child(evt_props: impl Props, props: impl Props) -> Active {
+    let incoming = Incoming::from_props(evt_props.and_props(&props));
 
     ACTIVE.with(|active| active.borrow().clone().join_child(incoming))
+}
+
+fn active_swap(incoming: &mut Active) {
+    ACTIVE.with(|active| {
+        mem::swap(incoming, &mut *active.borrow_mut());
+    })
+}
+
+fn active_current() -> Active {
+    ACTIVE.with(|active| active.borrow().clone())
 }
 
 fn filter_ctxt_props(props: impl Props) -> impl Props {
@@ -906,6 +974,19 @@ impl ActiveCtxt {
     }
 
     /**
+    Get an active context from a W3C traceparent.
+
+    The traceparent will be considered a root in the trace.
+    */
+    fn from_traceparent(traceparent: Traceparent) -> Option<Self> {
+        Self::new_root(
+            traceparent.trace_id,
+            traceparent.span_id,
+            Some(traceparent.trace_flags),
+        )
+    }
+
+    /**
     Get a W3C traceparent of the active context.
     */
     fn into_traceparent(self) -> Traceparent {
@@ -921,6 +1002,13 @@ impl Active {
         Active {
             ctxt: None,
             state: None,
+        }
+    }
+
+    fn from_parts(traceparent: Option<Traceparent>, tracestate: Option<Tracestate>) -> Self {
+        Active {
+            ctxt: traceparent.and_then(ActiveCtxt::from_traceparent),
+            state: tracestate,
         }
     }
 
