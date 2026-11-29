@@ -112,7 +112,6 @@ ctxt.push_for(
         extent: timer,
         "wait a bit",
         evt_kind: "span",
-        sleep_ms,
     );
 });
 ```
