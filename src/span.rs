@@ -822,6 +822,25 @@ impl SpanCtxt {
     pub fn push<T: Ctxt>(&self, ctxt: T) -> Frame<T> {
         Frame::push(ctxt, self)
     }
+
+    /**
+    Push the [`SpanCtxt`] onto the ambient context, including details about the span in `evt`.
+
+    If `evt` carries the well-known [`KEY_CTXT_DISCARD`] property with the value `true`, then the span is considered disabled.
+    In other cases the span is considered enabled.
+    */
+    pub fn push_for<T: Ctxt>(&self, ctxt: T, evt: impl ToEvent) -> Frame<T> {
+        let evt = evt.to_event();
+
+        let span = Span::new(
+            evt.mdl().by_ref(),
+            evt.extent().cloned(),
+            self.and_props(evt.props()),
+        )
+        .with_tpl(evt.tpl().by_ref());
+
+        Frame::push_for(ctxt, span, self)
+    }
 }
 
 impl Props for SpanCtxt {
@@ -3812,6 +3831,86 @@ mod tests {
 
         ctxt.exit(&mut frame);
         ctxt.close(frame);
+    }
+
+    #[test]
+    fn span_ctxt_push_for() {
+        struct MyCtxt {
+            span_ctxt: SpanCtxt,
+            called: Cell<bool>,
+        }
+
+        impl Ctxt for MyCtxt {
+            type Current = Empty;
+            type Frame = ();
+
+            fn open_root<P: Props>(&self, _: P) -> Self::Frame {
+                unimplemented!()
+            }
+
+            fn open_push_for<E: ToEvent, P: Props>(&self, evt: E, props: P) -> Self::Frame {
+                let evt = evt.to_event();
+
+                assert_eq!("test", evt.mdl());
+                assert_eq!("my event", evt.tpl().as_literal().unwrap());
+                assert_eq!(
+                    Timestamp::from_unix(Duration::from_secs(1)).unwrap()
+                        ..Timestamp::from_unix(Duration::from_secs(2)).unwrap(),
+                    *evt.extent().unwrap().as_range().unwrap()
+                );
+                assert_eq!(true, evt.props().pull::<bool, _>("evt_prop").unwrap());
+                assert_eq!(
+                    Kind::Span,
+                    evt.props().pull::<Kind, _>(KEY_EVT_KIND).unwrap()
+                );
+                assert_eq!(self.span_ctxt, evt.props().collect::<SpanCtxt>());
+                assert_eq!(self.span_ctxt, props.collect::<SpanCtxt>());
+
+                self.called.set(true);
+            }
+
+            fn enter(&self, _: &mut Self::Frame) {}
+
+            fn with_current<R, F: FnOnce(&Self::Current) -> R>(&self, _: F) -> R {
+                unimplemented!()
+            }
+
+            fn exit(&self, _: &mut Self::Frame) {}
+
+            fn close(&self, _: Self::Frame) {}
+        }
+
+        let span_ctxt = SpanCtxt::new(
+            TraceId::from_u128(1),
+            SpanId::from_u64(2),
+            SpanId::from_u64(3),
+        );
+
+        let ctxt = MyCtxt {
+            span_ctxt,
+            called: Cell::new(false),
+        };
+
+        let _ = span_ctxt.push_for(
+            &ctxt,
+            Event::new(
+                Path::new_raw("test"),
+                Template::literal("my event"),
+                Timestamp::from_unix(Duration::from_secs(1)).unwrap()
+                    ..Timestamp::from_unix(Duration::from_secs(2)).unwrap(),
+                [
+                    // Retained
+                    ("evt_prop", Value::from(true)),
+                    // Overridden
+                    ("evt_kind", Value::from("metric")),
+                    ("trace_id", Value::from("00000000000000000000000000000004")),
+                    ("span_parent", Value::from("0000000000000005")),
+                    ("span_id", Value::from("0000000000000006")),
+                ],
+            ),
+        );
+
+        assert!(ctxt.called.get());
     }
 
     #[test]

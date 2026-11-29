@@ -105,14 +105,13 @@ use std::{
     str::{self, FromStr},
 };
 
-use emit::str::ToStr;
-use emit::value::ToValue;
-use emit::well_known::KEY_CTXT_DISCARD;
 use emit::{
     Ctxt, Empty, Filter, Frame, Props, Str, Value,
     event::ToEvent,
     span::{SpanCtxt, SpanId, TraceId},
-    well_known::{KEY_SPAN_ID, KEY_SPAN_PARENT, KEY_TRACE_ID},
+    str::ToStr as _,
+    value::ToValue as _,
+    well_known::{KEY_CTXT_DISCARD, KEY_SPAN_ID, KEY_SPAN_PARENT, KEY_TRACE_ID},
 };
 
 /**
@@ -225,6 +224,32 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/**
+Get the current [`Traceparent`] and [`Tracestate`].
+
+This method is equivalent to calling [`Traceparent::current`] and [`Tracestate::current`], but avoids some duplicate overhead.
+*/
+pub fn current() -> (Traceparent, Tracestate) {
+    active_current().into_w3c()
+}
+
+/**
+Set the current [`Traceparent`] and [`Tracestate`].
+
+This method is equivalent to calling [`Traceparent::push`] and [`Tracestate::push`], but avoids some duplicate overhead.
+*/
+pub fn push(traceparent: Traceparent, tracestate: Tracestate) -> Frame<TraceparentCtxt> {
+    let active = active_current();
+
+    Frame::from_parts(
+        TraceparentCtxt::new(Empty),
+        TraceparentCtxtFrame {
+            slot: active.join_from_w3c(Incoming::from_w3c(Some(traceparent), Some(tracestate))),
+            inner: Empty,
+        },
+    )
+}
 
 /**
 A [W3C traceparent](https://www.w3.org/TR/trace-context/#traceparent-header).
@@ -660,19 +685,7 @@ impl<P: Props + ?Sized> Props for TraceparentCtxtProps<P> {
         &'kv self,
         mut for_each: F,
     ) -> ControlFlow<()> {
-        if let Some(ActiveCtxt {
-            ref trace_id,
-            ref span_parent,
-            ref span_id,
-            trace_flags,
-        }) = self.active.ctxt
-        {
-            if trace_flags.is_sampled() {
-                for_each(KEY_TRACE_ID.to_str(), trace_id.to_value())?;
-                for_each(KEY_SPAN_PARENT.to_str(), span_parent.to_value())?;
-                for_each(KEY_SPAN_ID.to_str(), span_id.to_value())?;
-            }
-        }
+        self.active.ctxt.for_each(&mut for_each)?;
 
         // SAFETY: This type is only exposed for arbitrarily short (`for<'a>`) lifetimes
         // so inner it's guaranteed to be valid for `'kv`, which must be shorter than its
@@ -708,28 +721,28 @@ impl<C: Ctxt> Ctxt for TraceparentCtxt<C> {
     }
 
     fn open_root<P: Props>(&self, props: P) -> Self::Frame {
-        let slot = active_join_child(Empty, &props);
+        let slot = active_join_from_ctxt(Empty, &props);
         let inner = self.inner.open_root(filter_ctxt_props(props));
 
         TraceparentCtxtFrame { slot, inner }
     }
 
     fn open_push<P: Props>(&self, props: P) -> Self::Frame {
-        let slot = active_join_child(Empty, &props);
+        let slot = active_join_from_ctxt(Empty, &props);
         let inner = self.inner.open_push(filter_ctxt_props(props));
 
         TraceparentCtxtFrame { slot, inner }
     }
 
     fn open_root_for<E: ToEvent, P: Props>(&self, evt: E, props: P) -> Self::Frame {
-        let slot = active_join_child(evt.to_event().props(), &props);
+        let slot = active_join_from_ctxt(evt.to_event().props(), &props);
         let inner = self.inner.open_root_for(evt, filter_ctxt_props(props));
 
         TraceparentCtxtFrame { slot, inner }
     }
 
     fn open_push_for<E: ToEvent, P: Props>(&self, evt: E, props: P) -> Self::Frame {
-        let slot = active_join_child(evt.to_event().props(), &props);
+        let slot = active_join_from_ctxt(evt.to_event().props(), &props);
         let inner = self.inner.open_push_for(evt, filter_ctxt_props(props));
 
         TraceparentCtxtFrame { slot, inner }
@@ -846,74 +859,23 @@ pub const fn in_sampled_trace_filter(match_events_outside_traces: bool) -> InSam
     InSampledTraceFilter::new(match_events_outside_traces)
 }
 
+fn filter_ctxt_props(props: impl Props) -> impl Props {
+    props.filter(|k, _| match k.get() {
+        KEY_TRACE_ID => false,
+        KEY_SPAN_ID => false,
+        KEY_SPAN_PARENT => false,
+        _ => true,
+    })
+}
+
 thread_local! {
     static ACTIVE: RefCell<Active> = RefCell::new(Active::empty());
 }
 
-/**
-Get the current [`Traceparent`] and [`Tracestate`].
-
-This method is equivalent to calling [`Traceparent::current`] and [`Tracestate::current`], but avoids some duplicate overhead.
-*/
-pub fn current() -> (Traceparent, Tracestate) {
-    ACTIVE.with(|active| active.borrow().clone().into_parts())
-}
-
-fn current_traceparent() -> Traceparent {
-    current().0
-}
-
-fn current_tracestate() -> Tracestate {
-    current().1
-}
-
-/**
-Set the current [`Traceparent`] and [`Tracestate`].
-
-This method is equivalent to calling [`Traceparent::push`] and [`Tracestate::push`], but avoids some duplicate overhead.
-*/
-pub fn push(traceparent: Traceparent, tracestate: Tracestate) -> Frame<TraceparentCtxt> {
-    let active = active_current();
-
-    Frame::from_parts(
-        TraceparentCtxt::new(Empty),
-        TraceparentCtxtFrame {
-            slot: active.join_from_parts(Some(traceparent), Some(tracestate)),
-            inner: Empty,
-        },
-    )
-}
-
-fn push_traceparent(traceparent: Traceparent) -> Frame<TraceparentCtxt> {
-    let active = active_current();
-    let tracestate = active.tracestate.clone();
-
-    Frame::from_parts(
-        TraceparentCtxt::new(Empty),
-        TraceparentCtxtFrame {
-            slot: active.join_from_parts(Some(traceparent), tracestate),
-            inner: Empty,
-        },
-    )
-}
-
-fn push_tracestate(tracestate: Tracestate) -> Frame<TraceparentCtxt> {
-    let active = active_current();
-    let traceparent = active.ctxt.map(|ctxt| ctxt.into_traceparent());
-
-    Frame::from_parts(
-        TraceparentCtxt::new(Empty),
-        TraceparentCtxtFrame {
-            slot: active.join_from_parts(traceparent, Some(tracestate)),
-            inner: Empty,
-        },
-    )
-}
-
-fn active_join_child(evt_props: impl Props, props: impl Props) -> Active {
+fn active_join_from_ctxt(evt_props: impl Props, props: impl Props) -> Active {
     let incoming = Incoming::from_props(evt_props.pull(KEY_CTXT_DISCARD).unwrap_or(false), props);
 
-    ACTIVE.with(|active| active.borrow().clone().join_child(incoming))
+    ACTIVE.with(|active| active.borrow().clone().join_from_ctxt(incoming))
 }
 
 fn active_swap(incoming: &mut Active) {
@@ -926,13 +888,38 @@ fn active_current() -> Active {
     ACTIVE.with(|active| active.borrow().clone())
 }
 
-fn filter_ctxt_props(props: impl Props) -> impl Props {
-    props.filter(|k, _| match k.get() {
-        KEY_TRACE_ID => false,
-        KEY_SPAN_ID => false,
-        KEY_SPAN_PARENT => false,
-        _ => true,
-    })
+fn current_traceparent() -> Traceparent {
+    active_current().into_w3c().0
+}
+
+fn current_tracestate() -> Tracestate {
+    active_current().into_w3c().1
+}
+
+fn push_traceparent(traceparent: Traceparent) -> Frame<TraceparentCtxt> {
+    let active = active_current();
+    let tracestate = active.tracestate.clone();
+
+    Frame::from_parts(
+        TraceparentCtxt::new(Empty),
+        TraceparentCtxtFrame {
+            slot: active.join_from_w3c(Incoming::from_w3c(Some(traceparent), tracestate)),
+            inner: Empty,
+        },
+    )
+}
+
+fn push_tracestate(tracestate: Tracestate) -> Frame<TraceparentCtxt> {
+    let active = active_current();
+    let traceparent = active.ctxt.map(|ctxt| ctxt.into_w3c());
+
+    Frame::from_parts(
+        TraceparentCtxt::new(Empty),
+        TraceparentCtxtFrame {
+            slot: active.join_from_w3c(Incoming::from_w3c(traceparent, Some(tracestate))),
+            inner: Empty,
+        },
+    )
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -947,6 +934,21 @@ struct ActiveCtxt {
     span_parent: Option<SpanId>,
     span_id: SpanId,
     trace_flags: TraceFlags,
+}
+
+impl Props for ActiveCtxt {
+    fn for_each<'kv, F: FnMut(Str<'kv>, Value<'kv>) -> ControlFlow<()>>(
+        &'kv self,
+        mut for_each: F,
+    ) -> ControlFlow<()> {
+        if self.trace_flags.is_sampled() {
+            for_each(KEY_TRACE_ID.to_str(), self.trace_id.to_value())?;
+            for_each(KEY_SPAN_PARENT.to_str(), self.span_parent.to_value())?;
+            for_each(KEY_SPAN_ID.to_str(), self.span_id.to_value())?;
+        }
+
+        ControlFlow::Continue(())
+    }
 }
 
 impl ActiveCtxt {
@@ -987,7 +989,7 @@ impl ActiveCtxt {
     /**
     Get a W3C traceparent of the active context.
     */
-    fn into_traceparent(self) -> Traceparent {
+    fn into_w3c(self) -> Traceparent {
         Traceparent::new(Some(self.trace_id), Some(self.span_id), self.trace_flags)
     }
 }
@@ -1006,51 +1008,43 @@ impl Active {
     /**
     Join an incoming traceparent and tracestate to the active state, returning a new active state.
 
-    Unlike `join_child`, this method allows the trace id to be changed, even if there's another active already.
+    Unlike `join_from_ctxt`, this method allows the trace id to be changed, even if there's another active already.
     */
-    fn join_from_parts(
-        self,
-        traceparent: Option<Traceparent>,
-        tracestate: Option<Tracestate>,
-    ) -> Self {
+    fn join_from_w3c(self, incoming: Incoming) -> Self {
         // This mostly matches `join_child`, except allows traceparents for different traces
 
         let Some(current_ctxt) = self.ctxt else {
             // We're starting a new trace
 
             return Active {
-                ctxt: traceparent.and_then(|traceparent| {
-                    ActiveCtxt::new(
-                        traceparent.trace_id,
-                        None,
-                        traceparent.span_id,
-                        Some(traceparent.trace_flags),
-                    )
-                }),
-                tracestate,
+                ctxt: ActiveCtxt::new(
+                    incoming.trace_id,
+                    None,
+                    incoming.span_id,
+                    incoming.trace_flags,
+                ),
+                tracestate: incoming.tracestate,
             };
         };
 
         Active {
-            ctxt: traceparent.and_then(|traceparent| {
-                if Some(current_ctxt.trace_id) == traceparent.trace_id
-                    && Some(current_ctxt.span_id) == traceparent.span_id
-                {
-                    // We're in the same span
+            ctxt: if Some(current_ctxt.trace_id) == incoming.trace_id
+                && Some(current_ctxt.span_id) == incoming.span_id
+            {
+                // We're in the same span
 
-                    Some(current_ctxt)
-                } else {
-                    // We're in a different span, and possibly different trace
+                Some(current_ctxt)
+            } else {
+                // We're in a different span, and possibly different trace
 
-                    ActiveCtxt::new(
-                        traceparent.trace_id,
-                        None,
-                        traceparent.span_id,
-                        Some(traceparent.trace_flags),
-                    )
-                }
-            }),
-            tracestate,
+                ActiveCtxt::new(
+                    incoming.trace_id,
+                    None,
+                    incoming.span_id,
+                    incoming.trace_flags,
+                )
+            },
+            tracestate: incoming.tracestate,
         }
     }
 
@@ -1059,7 +1053,7 @@ impl Active {
 
     State only changes when the span id does, and any incoming state that conflicts with what's already active is ignored.
     */
-    fn join_child(self, incoming: Incoming) -> Active {
+    fn join_from_ctxt(self, incoming: Incoming) -> Active {
         // The logic here is intentionally simplistic and ignores edge cases around attempting
         // to join spans from different traces together. The goal is to have a simple set of rules
         // that behaves consistently with standard `emit` features, so cases where it diverges
@@ -1121,10 +1115,10 @@ impl Active {
     /**
     Convert the active state into a W3C traceparent and tracestate.
     */
-    fn into_parts(self) -> (Traceparent, Tracestate) {
+    fn into_w3c(self) -> (Traceparent, Tracestate) {
         (
             self.ctxt
-                .map(|ctxt| ctxt.into_traceparent())
+                .map(|ctxt| ctxt.into_w3c())
                 .unwrap_or(Traceparent::empty()),
             self.tracestate.unwrap_or(Tracestate::empty()),
         )
@@ -1141,6 +1135,19 @@ struct Incoming {
 }
 
 impl Incoming {
+    /**
+    Construct incoming context from a traceparent and tracestate header.
+    */
+    fn from_w3c(traceparent: Option<Traceparent>, tracestate: Option<Tracestate>) -> Self {
+        Incoming {
+            trace_id: traceparent.and_then(|traceparent| traceparent.trace_id),
+            span_parent: None,
+            span_id: traceparent.and_then(|traceparent| traceparent.span_id),
+            trace_flags: traceparent.map(|traceparent| traceparent.trace_flags),
+            tracestate,
+        }
+    }
+
     /**
     Pull incoming context from a set of props `P`.
     */
@@ -1174,10 +1181,10 @@ mod tests {
     };
 
     use emit::props::OwnedProps;
-    use std::{
-        sync::atomic::{AtomicUsize, Ordering},
-        thread,
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(not(target_os = "wasi"))]
+    use std::thread;
 
     fn ctxt() -> TraceparentCtxt<ThreadLocalCtxt> {
         TraceparentCtxt::new(ThreadLocalCtxt::new())
@@ -1365,7 +1372,7 @@ mod tests {
     }
 
     #[test]
-    fn join_child_cases() {
+    fn join_from_ctxt_cases() {
         for (current, incoming, expected) in [
             // New sampled trace
             (
@@ -1971,14 +1978,14 @@ mod tests {
         ] {
             assert_eq!(
                 expected,
-                current.clone().join_child(incoming.clone()),
+                current.clone().join_from_ctxt(incoming.clone()),
                 "({current:?}).join_child({incoming:?})"
             );
         }
     }
 
     #[test]
-    fn join_from_parts_cases() {
+    fn join_from_w3c_cases() {
         for (current, traceparent, tracestate, expected) in [
             // New sampled trace
             (
@@ -2339,7 +2346,7 @@ mod tests {
                 expected,
                 current
                     .clone()
-                    .join_from_parts(traceparent.clone(), tracestate.clone()),
+                    .join_from_w3c(Incoming::from_w3c(traceparent.clone(), tracestate.clone())),
                 "({current:?}).join_from_parts({traceparent:?}, {tracestate:?})"
             );
         }
