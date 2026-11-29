@@ -72,7 +72,7 @@ let ctxt = emit::SpanCtxt::current(emit::ctxt())
 // - `span_kind`: `consumer`
 ctxt.push_for(
     emit::ctxt(),
-    emit::evt!("wait a bit", evt_kind: "span", span_kind: "consumer")
+    emit::evt!("wait a bit", span_kind: "consumer")
 ).call(move || {
     let timer = emit::Timer::start(emit::clock());
 
