@@ -748,6 +748,14 @@ impl<C: Ctxt> Ctxt for TraceparentCtxt<C> {
         TraceparentCtxtFrame { slot, inner }
     }
 
+    #[allow(deprecated)]
+    fn open_disabled<P: Props>(&self, props: P) -> Self::Frame {
+        let slot = active_join_from_ctxt((KEY_CTXT_DISCARD, true), &props);
+        let inner = self.inner.open_disabled(filter_ctxt_props(props));
+
+        TraceparentCtxtFrame { slot, inner }
+    }
+
     fn enter(&self, frame: &mut Self::Frame) {
         active_swap(&mut frame.slot);
         self.inner.enter(&mut frame.inner);

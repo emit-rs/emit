@@ -437,6 +437,19 @@ impl<T: Ctxt> Ctxt for AssertInternal<T> {
         self.0.open_push(props)
     }
 
+    fn open_root_for<E: ToEvent, P: Props>(&self, evt: E, props: P) -> Self::Frame {
+        self.0.open_root_for(evt, props)
+    }
+
+    fn open_push_for<E: ToEvent, P: Props>(&self, evt: E, props: P) -> Self::Frame {
+        self.0.open_push_for(evt, props)
+    }
+
+    #[allow(deprecated)]
+    fn open_disabled<P: Props>(&self, props: P) -> Self::Frame {
+        self.0.open_disabled(props)
+    }
+
     fn enter(&self, local: &mut Self::Frame) {
         self.0.enter(local)
     }
