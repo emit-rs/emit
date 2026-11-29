@@ -3287,10 +3287,7 @@ mod tests {
     #[cfg(all(feature = "std", feature = "rand", not(miri)))]
     use emit_core::filter;
 
-    use std::time::Duration;
-
-    #[cfg(all(feature = "std", feature = "rand", not(miri)))]
-    use std::cell::Cell;
+    use std::{cell::Cell, time::Duration};
 
     use crate::Timestamp;
 
