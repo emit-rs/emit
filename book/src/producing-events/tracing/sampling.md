@@ -86,3 +86,33 @@ fn main() {
     rt.blocking_flush(std::time::Duration::from_secs(5));
 }
 ```
+
+If you're managing your span context manually, you can also construct unsampled spans by passing the `ctxt_discard` [well-known property](https://docs.rs/emit/2.23.0/emit/well_known/index.html) when adding context:
+
+```rust
+# extern crate emit;
+// Create a new span context
+let ctxt = emit::SpanCtxt::current(emit::ctxt())
+    .new_child(emit::rng());
+
+ctxt.push_for(
+    emit::ctxt(),
+    emit::evt!(
+        "wait a bit",
+        // `ctxt_disabled: true` tells the context not to make the properties ambient, but it can still track them
+        // This lets you propagate a sampling decision, without producing span events for unsampled traces
+        ctxt_disabled: true,
+    )
+).call(move || {
+    let timer = emit::Timer::start(emit::clock());
+
+    // Your code goes here
+
+    emit::emit!(
+        extent: timer,
+        "wait a bit",
+        evt_kind: "span",
+        sleep_ms,
+    );
+});
+```
