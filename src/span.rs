@@ -28,8 +28,8 @@ use emit_core::{
     timestamp::Timestamp,
     value::{FromValue, ToValue, Value},
     well_known::{
-        KEY_EVT_KIND, KEY_SPAN_ID, KEY_SPAN_KIND, KEY_SPAN_NAME, KEY_SPAN_PARENT, KEY_TRACE_ID,
-        SPAN_KIND_CLIENT, SPAN_KIND_CONSUMER, SPAN_KIND_INTERNAL, SPAN_KIND_PRODUCER,
+        KEY_CTXT_DISCARD, KEY_EVT_KIND, KEY_SPAN_ID, KEY_SPAN_KIND, KEY_SPAN_NAME, KEY_SPAN_PARENT,
+        KEY_TRACE_ID, SPAN_KIND_CLIENT, SPAN_KIND_CONSUMER, SPAN_KIND_INTERNAL, SPAN_KIND_PRODUCER,
         SPAN_KIND_SERVER,
     },
 };
@@ -37,6 +37,7 @@ use emit_core::{
 #[cfg(feature = "alloc")]
 use emit_core::well_known::KEY_SPAN_LINKS;
 
+pub use self::completion::Completion;
 use crate::{Frame, Timer, kind::Kind, level::Level};
 use core::{
     fmt, mem,
@@ -44,8 +45,7 @@ use core::{
     ops::ControlFlow,
     str::{self, FromStr},
 };
-
-pub use self::completion::Completion;
+use emit_core::props::FromProps;
 
 /**
 A [W3C Trace Id](https://www.w3.org/TR/trace-context/#trace-id).
@@ -775,13 +775,7 @@ impl SpanCtxt {
     This method will pull the [`TraceId`] from [`KEY_TRACE_ID`], the `SpanId` from [`KEY_SPAN_ID`], and the parent [`SpanId`] from [`KEY_SPAN_PARENT`].
     */
     pub fn current(ctxt: impl Ctxt) -> Self {
-        ctxt.with_current(|current| {
-            SpanCtxt::new(
-                current.pull::<TraceId, _>(KEY_TRACE_ID),
-                current.pull::<SpanId, _>(KEY_SPAN_PARENT),
-                current.pull::<SpanId, _>(KEY_SPAN_ID),
-            )
-        })
+        ctxt.with_current(|current| current.collect())
     }
 
     /**
@@ -828,6 +822,25 @@ impl SpanCtxt {
     pub fn push<T: Ctxt>(&self, ctxt: T) -> Frame<T> {
         Frame::push(ctxt, self)
     }
+
+    /**
+    Push the [`SpanCtxt`] onto the ambient context, including details about the span in `evt`.
+
+    If `evt` carries the well-known [`KEY_CTXT_DISCARD`] property with the value `true`, then the span is considered disabled.
+    In other cases the span is considered enabled.
+    */
+    pub fn push_for<T: Ctxt>(&self, ctxt: T, evt: impl ToEvent) -> Frame<T> {
+        let evt = evt.to_event();
+
+        let span = Span::new(
+            evt.mdl().by_ref(),
+            evt.extent().cloned(),
+            self.and_props(evt.props()),
+        )
+        .with_tpl(evt.tpl().by_ref());
+
+        Frame::push_for(ctxt, span, self)
+    }
 }
 
 impl Props for SpanCtxt {
@@ -848,6 +861,16 @@ impl Props for SpanCtxt {
         }
 
         ControlFlow::Continue(())
+    }
+}
+
+impl<'kv> FromProps<'kv> for SpanCtxt {
+    fn from_props<P: Props + ?Sized>(props: &'kv P) -> Self {
+        SpanCtxt::new(
+            props.pull::<TraceId, _>(KEY_TRACE_ID),
+            props.pull::<SpanId, _>(KEY_SPAN_PARENT),
+            props.pull::<SpanId, _>(KEY_SPAN_ID),
+        )
     }
 }
 
@@ -2484,25 +2507,33 @@ impl<'a, T: Clock, P: Props, F: Completion> SpanGuard<'a, T, P, F> {
 
         let span_ctxt = SpanCtxt::current(&ctxt).new_child(rng);
 
-        // Check whether the span should be constructed using a dummy event
+        let evt = Span::new(
+            span_mdl.by_ref(),
+            Empty,
+            (&span_props).and_props(&ctxt_props).and_props(&span_ctxt),
+        )
+        .with_tpl(START_TEMPLATE.by_ref());
+
+        // Check whether the span should be by filtering on a dummy event
         let is_enabled = ctxt.with_current(|current_ctxt_props| {
             filter.matches(
-                Span::new(
-                    span_mdl.by_ref(),
-                    Empty,
-                    (&span_props)
-                        .and_props(&ctxt_props)
-                        .and_props(span_ctxt)
-                        .and_props(current_ctxt_props),
-                )
-                .to_event()
-                .with_tpl(START_TEMPLATE.by_ref()),
+                &evt.to_event()
+                    .map_props(|props| props.and_props(current_ctxt_props)),
             )
         });
 
-        // Create a guard for the span
-        // This can be completed automatically by dropping
-        // or manually through the `complete` method
+        // Create a frame based on the same dummy event
+        let frame = if is_enabled {
+            Frame::push_for(ctxt, evt, (&ctxt_props).and_props(&span_ctxt))
+        } else {
+            Frame::push_for(
+                ctxt,
+                evt.map_props(|props| props.and_props((KEY_CTXT_DISCARD, true))),
+                (&ctxt_props).and_props(&span_ctxt),
+            )
+        };
+
+        // Construct our guard type over the completion
         let guard = SpanGuard {
             state: SpanGuardState::Initial(clock),
             data: Some(SpanGuardData {
@@ -2513,21 +2544,7 @@ impl<'a, T: Clock, P: Props, F: Completion> SpanGuard<'a, T, P, F> {
             completion: if is_enabled { Some(completion) } else { None },
         };
 
-        // Create a frame for the span props
-        // This includes the trace and span ids
-        let frame = guard.push_ctxt(ctxt, ctxt_props);
-
         (guard, frame)
-    }
-
-    fn push_ctxt<C: Ctxt>(&self, ctxt: C, ctxt_props: impl Props) -> Frame<C> {
-        let span_ctxt = self.data.as_ref().expect("span is already complete").ctxt;
-
-        if self.is_enabled() {
-            Frame::push(ctxt, ctxt_props.and_props(span_ctxt))
-        } else {
-            Frame::disabled(ctxt, ctxt_props.and_props(span_ctxt))
-        }
     }
 
     /**
@@ -3270,10 +3287,7 @@ mod tests {
     #[cfg(all(feature = "std", feature = "rand", not(miri)))]
     use emit_core::filter;
 
-    use std::time::Duration;
-
-    #[cfg(all(feature = "std", feature = "rand", not(miri)))]
-    use std::cell::Cell;
+    use std::{cell::Cell, time::Duration};
 
     use crate::Timestamp;
 
@@ -3814,6 +3828,86 @@ mod tests {
 
         ctxt.exit(&mut frame);
         ctxt.close(frame);
+    }
+
+    #[test]
+    fn span_ctxt_push_for() {
+        struct MyCtxt {
+            span_ctxt: SpanCtxt,
+            called: Cell<bool>,
+        }
+
+        impl Ctxt for MyCtxt {
+            type Current = Empty;
+            type Frame = ();
+
+            fn open_root<P: Props>(&self, _: P) -> Self::Frame {
+                unimplemented!()
+            }
+
+            fn open_push_for<E: ToEvent, P: Props>(&self, evt: E, props: P) -> Self::Frame {
+                let evt = evt.to_event();
+
+                assert_eq!("test", evt.mdl());
+                assert_eq!("my event", evt.tpl().as_literal().unwrap());
+                assert_eq!(
+                    Timestamp::from_unix(Duration::from_secs(1)).unwrap()
+                        ..Timestamp::from_unix(Duration::from_secs(2)).unwrap(),
+                    *evt.extent().unwrap().as_range().unwrap()
+                );
+                assert_eq!(true, evt.props().pull::<bool, _>("evt_prop").unwrap());
+                assert_eq!(
+                    Kind::Span,
+                    evt.props().pull::<Kind, _>(KEY_EVT_KIND).unwrap()
+                );
+                assert_eq!(self.span_ctxt, evt.props().collect::<SpanCtxt>());
+                assert_eq!(self.span_ctxt, props.collect::<SpanCtxt>());
+
+                self.called.set(true);
+            }
+
+            fn enter(&self, _: &mut Self::Frame) {}
+
+            fn with_current<R, F: FnOnce(&Self::Current) -> R>(&self, _: F) -> R {
+                unimplemented!()
+            }
+
+            fn exit(&self, _: &mut Self::Frame) {}
+
+            fn close(&self, _: Self::Frame) {}
+        }
+
+        let span_ctxt = SpanCtxt::new(
+            TraceId::from_u128(1),
+            SpanId::from_u64(2),
+            SpanId::from_u64(3),
+        );
+
+        let ctxt = MyCtxt {
+            span_ctxt,
+            called: Cell::new(false),
+        };
+
+        let _ = span_ctxt.push_for(
+            &ctxt,
+            Event::new(
+                Path::new_raw("test"),
+                Template::literal("my event"),
+                Timestamp::from_unix(Duration::from_secs(1)).unwrap()
+                    ..Timestamp::from_unix(Duration::from_secs(2)).unwrap(),
+                [
+                    // Retained
+                    ("evt_prop", Value::from(true)),
+                    // Overridden
+                    ("evt_kind", Value::from("metric")),
+                    ("trace_id", Value::from("00000000000000000000000000000004")),
+                    ("span_parent", Value::from("0000000000000005")),
+                    ("span_id", Value::from("0000000000000006")),
+                ],
+            ),
+        );
+
+        assert!(ctxt.called.get());
     }
 
     #[test]

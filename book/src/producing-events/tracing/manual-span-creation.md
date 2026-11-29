@@ -60,6 +60,34 @@ ctxt.push(emit::ctxt())
 
 This approach can be used, for example, in web frameworks that split request handling across multiple independent function calls.
 
+You can pass additional details about your span to the context in the form of an event:
+
+```rust
+# extern crate emit;
+let ctxt = emit::SpanCtxt::current(emit::ctxt())
+    .new_child(emit::rng());
+
+// The `emit::evt!` includes extra context for our span that isn't intended to become ambient, in this case:
+// - `span_name`: `wait a bit`
+// - `span_kind`: `consumer`
+ctxt.push_for(
+    emit::ctxt(),
+    emit::evt!("wait a bit", span_kind: "consumer")
+).call(move || {
+    let timer = emit::Timer::start(emit::clock());
+
+    // Your code goes here
+
+    emit::emit!(
+        extent: timer,
+        "wait a bit",
+        evt_kind: "span",
+    );
+});
+```
+
+## Creating spans without ambient context
+
 Trace and span ids don't need to be managed by `emit` if you have another scheme in mind. In these cases, they can be attached as regular properties to the span event:
 
 ```rust
