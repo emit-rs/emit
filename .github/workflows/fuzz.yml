@@ -16,7 +16,8 @@ jobs:
         run: rustup default nightly
 
       - name: Install cargo-afl
-        run: cargo install cargo-afl
+        # Pinned: see https://github.com/rust-fuzz/afl.rs/issues/760
+        run: cargo install cargo-afl@0.18.2
 
       - name: Configure AFL
         run: cargo afl config --build --force && cargo afl system-config
