@@ -4,6 +4,7 @@ on: [push, pull_request]
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_AFL_VERSION: 0.18.2
 
 jobs:
   fuzz:
@@ -16,8 +17,7 @@ jobs:
         run: rustup default nightly
 
       - name: Install cargo-afl
-        # Pinned: see https://github.com/rust-fuzz/afl.rs/issues/760
-        run: cargo install cargo-afl@0.18.2
+        run: cargo install cargo-afl@$CARGO_AFL_VERSION
 
       - name: Configure AFL
         run: cargo afl config --build --force && cargo afl system-config
