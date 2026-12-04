@@ -1,0 +1,61 @@
+name: wasi
+
+on: [push, pull_request]
+
+env:
+  CARGO_TERM_COLOR: always
+  WASMTIME_VERSION: v51.0.1
+
+jobs:
+  test:
+    name: Test (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - wasm32-wasip2
+          - wasm32-wasip3
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@8e5e7e5ab8b370d6c329ec480221332ada57f0ab
+
+      - name: Install Wasmtime
+        run: |
+          set -euo pipefail
+          curl -sSf https://wasmtime.dev/install.sh | bash -s -- --version "$WASMTIME_VERSION"
+          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
+
+      - name: Check Wasmtime
+        run: wasmtime --version
+
+      - name: Install Rust toolchain
+        run: |
+          rustup default nightly
+          rustup target add ${{ matrix.target }}
+
+      - name: Install cargo-hack
+        run: cargo install cargo-hack
+
+      - name: core
+        working-directory: ./core
+        run: |
+          cargo test --target ${{ matrix.target }} --all-features --lib
+          cargo hack build --target ${{ matrix.target }} --feature-powerset --lib
+
+      - name: emit
+        run: |
+          cargo test --target ${{ matrix.target }} --all-features --lib
+          cargo hack build --target ${{ matrix.target }} --feature-powerset --lib
+
+      - name: term
+        working-directory: ./emitter/term
+        run: |
+          cargo test --target ${{ matrix.target }} --all-features --lib
+          cargo hack build --target ${{ matrix.target }} --feature-powerset --lib
+
+      - name: traceparent
+        working-directory: ./traceparent
+        run: |
+          cargo test --target ${{ matrix.target }} --all-features --lib
+          cargo hack build --target ${{ matrix.target }} --feature-powerset --lib

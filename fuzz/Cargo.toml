@@ -29,5 +29,5 @@ path = "otel_baggage/main.rs"
 path = "../"
 
 [dependencies.afl]
-version = "~0.17"
+version = "~0.19"
 optional = true
