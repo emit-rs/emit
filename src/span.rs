@@ -2528,7 +2528,7 @@ impl<'a, T: Clock, P: Props, F: Completion> SpanGuard<'a, T, P, F> {
         } else {
             Frame::push_for(
                 ctxt,
-                evt.map_props(|props| props.and_props((KEY_CTXT_DISCARD, true))),
+                evt.map_props(|props| (KEY_CTXT_DISCARD, true).and_props(props)),
                 (&ctxt_props).and_props(&span_ctxt),
             )
         };

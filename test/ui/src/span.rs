@@ -1,6 +1,6 @@
 use ::std::time::Duration;
 
-use emit::{Ctxt, Emitter, Kind, Props};
+use emit::{Ctxt, Emitter, Kind, Props, SpanKind, event::ToEvent};
 
 #[cfg(feature = "std")]
 use ::std::collections::BTreeMap;
@@ -8,7 +8,7 @@ use ::std::collections::BTreeMap;
 #[cfg(feature = "std")]
 use futures::FutureExt;
 
-use crate::util::{StaticCalled, StaticRuntime, static_runtime};
+use crate::util::*;
 
 #[allow(unused_imports)]
 use crate::shadow::*;
@@ -1777,6 +1777,100 @@ async fn span_setup_async() {
 
     assert!(SETUP_CALLED.was_called());
     assert!(DROP_CALLED.was_called());
+}
+
+#[test]
+fn span_props_for_ctxt() {
+    struct TestCtxt {
+        inner: SimpleCtxt,
+    }
+
+    impl Ctxt for TestCtxt {
+        type Frame = SimpleCtxtFrame;
+        type Current = SimpleCtxtProps;
+
+        fn open_root<P: Props>(&self, props: P) -> Self::Frame {
+            self.inner.open_root(props)
+        }
+
+        fn open_push_for<E: ToEvent, P: Props>(&self, evt: E, props: P) -> Self::Frame {
+            let evt = evt.to_event();
+
+            assert_eq!(true, evt.props().pull::<bool, _>("evt_prop").unwrap());
+            assert_eq!(true, evt.props().pull::<bool, _>("ctxt_prop").unwrap());
+            assert_eq!("my_span", evt.props().pull::<&str, _>("span_name").unwrap());
+            assert_eq!(
+                SpanKind::Server,
+                evt.props().pull::<SpanKind, _>("span_kind").unwrap()
+            );
+            assert_eq!("{span_name} started", evt.tpl().to_string());
+
+            assert!(evt.props().get("trace_id").is_some());
+            assert!(evt.props().get("span_id").is_some());
+
+            CALLED.record();
+
+            self.inner.open_push_for(evt, props)
+        }
+
+        fn with_current<R, F: FnOnce(&Self::Current) -> R>(&self, with: F) -> R {
+            self.inner.with_current(with)
+        }
+
+        fn enter(&self, frame: &mut Self::Frame) {
+            self.inner.enter(frame)
+        }
+
+        fn exit(&self, frame: &mut Self::Frame) {
+            self.inner.exit(frame)
+        }
+
+        fn close(&self, frame: Self::Frame) {
+            self.inner.close(frame)
+        }
+    }
+
+    static CALLED: StaticCalled = StaticCalled::new();
+
+    static RT: emit::runtime::Runtime<
+        emit::Empty,
+        emit::Empty,
+        TestCtxt,
+        CountingClock,
+        CountingRng,
+    > = emit::runtime::Runtime::build(
+        emit::Empty,
+        emit::Empty,
+        TestCtxt {
+            inner: SimpleCtxt::new(),
+        },
+        CountingClock::new(),
+        CountingRng::new(),
+    );
+
+    #[emit::span(
+        rt: RT,
+        name: "my_span",
+        kind: "server",
+        evt_props: emit::props! {
+            evt_prop: true,
+        },
+        "test",
+        ctxt_prop: true,
+    )]
+    fn exec() {}
+
+    emit::Frame::push(
+        RT.ctxt(),
+        emit::props! {
+            ambient_prop: true,
+        },
+    )
+    .call(|| {
+        exec();
+    });
+
+    assert!(CALLED.was_called());
 }
 
 #[test]
