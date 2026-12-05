@@ -2,6 +2,7 @@
 
 use core::{
     any::Any,
+    error::Error,
     fmt,
     ops::{ControlFlow, Deref, DerefMut},
 };
@@ -29,7 +30,6 @@ use crate::{Metric, frame::Frame, span::Span};
 #[cfg(feature = "std")]
 use std::{
     boxed::Box,
-    error::Error,
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
@@ -307,7 +307,6 @@ pub trait CaptureAsError {
     fn capture(&self) -> Option<Value<'_>>;
 }
 
-#[cfg(feature = "std")]
 impl<T> CaptureAsError for T
 where
     T: Error + 'static,
@@ -317,7 +316,6 @@ where
     }
 }
 
-#[cfg(feature = "std")]
 impl CaptureAsError for dyn Error + 'static {
     fn capture(&self) -> Option<Value<'_>> {
         Some(self.to_value())

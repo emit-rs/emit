@@ -178,27 +178,13 @@ fn hooks() -> HashMap<&'static str, fn(TokenStream, TokenStream) -> syn::Result<
     map.insert(
         "as_error",
         (|args: TokenStream, expr: TokenStream| {
-            #[cfg(feature = "std")]
-            {
-                capture_as(
-                    "as_error",
-                    args,
-                    expr,
-                    quote!(__private_capture_as_error),
-                    quote!(__private_capture_as_error),
-                )
-            }
-            #[cfg(not(feature = "std"))]
-            {
-                use syn::spanned::Spanned;
-
-                let _ = args;
-
-                Err(syn::Error::new(
-                    expr.span(),
-                    "capturing errors is only possible when the `std` Cargo feature is enabled",
-                ))
-            }
+            capture_as(
+                "as_error",
+                args,
+                expr,
+                quote!(__private_capture_as_error),
+                quote!(__private_capture_as_error),
+            )
         }) as fn(TokenStream, TokenStream) -> syn::Result<TokenStream>,
     );
 

@@ -122,7 +122,6 @@ fn props_cfg_single() {
 }
 
 #[test]
-#[cfg(feature = "std")]
 fn props_capture_err() {
     use ::std::{error, io};
 
@@ -149,7 +148,6 @@ fn props_capture_err_string() {
 }
 
 #[test]
-#[cfg(feature = "std")]
 fn props_capture_err_anyhow() {
     use ::std::error;
 
@@ -515,7 +513,6 @@ fn props_ref() {
 }
 
 #[test]
-#[cfg(feature = "std")]
 fn props_as_error() {
     use ::std::{error, io};
 

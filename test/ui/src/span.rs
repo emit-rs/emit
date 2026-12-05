@@ -722,25 +722,20 @@ async fn async_span_evt_props() {
 }
 
 #[test]
-#[cfg(feature = "std")]
 fn span_evt_props_fn_name() {
     static RT: StaticRuntime = static_runtime(
         |evt| {
             assert_eq!("exec", evt.props().pull::<&str, _>("fn_name").unwrap());
-            assert_eq!(42, evt.props().pull::<i32, _>("a").unwrap());
         },
         |evt| {
             assert_eq!("exec", evt.props().pull::<&str, _>("fn_name").unwrap());
-            assert!(evt.props().get("a").is_none());
 
             true
         },
     );
 
-    #[emit::span(rt: RT, guard: span, evt_props: BTreeMap::new(), fn_name, "test")]
-    fn exec() {
-        span.props_mut().and_then(|props| props.insert("a", 42));
-    }
+    #[emit::span(rt: RT, guard: span, fn_name, "test")]
+    fn exec() {}
 
     exec();
 
@@ -955,7 +950,6 @@ fn span_ok_lvl() {
 }
 
 #[test]
-#[cfg(feature = "std")]
 fn span_err_lvl() {
     use ::std::io;
 
@@ -998,7 +992,6 @@ fn span_err_lvl() {
 }
 
 #[test]
-#[cfg(feature = "std")]
 fn span_err_lvl_explicit_return() {
     use ::std::io;
 
@@ -1032,7 +1025,6 @@ fn span_err_lvl_explicit_return() {
 }
 
 #[tokio::test]
-#[cfg(feature = "std")]
 async fn span_err_lvl_explicit_return_async() {
     use ::std::io;
 
@@ -1066,7 +1058,6 @@ async fn span_err_lvl_explicit_return_async() {
 }
 
 #[test]
-#[cfg(feature = "std")]
 fn span_err_lvl_impl_return() {
     use ::std::io;
 
@@ -1100,7 +1091,6 @@ fn span_err_lvl_impl_return() {
 }
 
 #[tokio::test]
-#[cfg(feature = "std")]
 async fn span_err_lvl_impl_return_async() {
     use ::std::io;
 
@@ -1134,7 +1124,6 @@ async fn span_err_lvl_impl_return_async() {
 }
 
 #[test]
-#[cfg(feature = "std")]
 fn span_err() {
     use ::std::io;
 
@@ -1171,7 +1160,6 @@ fn span_err() {
 }
 
 #[test]
-#[cfg(feature = "std")]
 fn span_err_shadow() {
     static ERR_RT: StaticRuntime = static_runtime(|_| {}, |_| true);
 
@@ -1188,7 +1176,6 @@ fn span_err_shadow() {
 }
 
 #[test]
-#[cfg(feature = "std")]
 fn span_err_inline() {
     static ERR_RT: StaticRuntime = static_runtime(|_| {}, |_| true);
 
@@ -1203,7 +1190,6 @@ fn span_err_inline() {
 }
 
 #[test]
-#[cfg(feature = "std")]
 fn span_err_err_lvl() {
     use ::std::io;
 
@@ -1240,7 +1226,6 @@ fn span_err_err_lvl() {
 }
 
 #[test]
-#[cfg(feature = "std")]
 fn span_err_str() {
     static ERR_RT: StaticRuntime = static_runtime(
         |evt| {
@@ -1262,7 +1247,6 @@ fn span_err_str() {
 }
 
 #[test]
-#[cfg(feature = "std")]
 fn span_err_anyhow_as_ref() {
     static ERR_RT: StaticRuntime = static_runtime(
         |evt| {
@@ -1284,7 +1268,6 @@ fn span_err_anyhow_as_ref() {
 }
 
 #[test]
-#[cfg(feature = "std")]
 fn info_span_ok_lvl() {
     use ::std::io;
 
@@ -1330,7 +1313,6 @@ fn info_span_ok_lvl() {
 }
 
 #[test]
-#[cfg(feature = "std")]
 fn info_span_err_lvl() {
     use ::std::io;
 
@@ -1376,7 +1358,6 @@ fn info_span_err_lvl() {
 }
 
 #[tokio::test]
-#[cfg(feature = "std")]
 async fn info_span_err_lvl_async() {
     use ::std::io;
 
@@ -1874,7 +1855,6 @@ fn span_props_for_ctxt() {
 }
 
 #[test]
-#[cfg(feature = "std")]
 fn span_props_precedence() {
     use ::std::io;
 

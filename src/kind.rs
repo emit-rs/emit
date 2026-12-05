@@ -145,8 +145,7 @@ impl fmt::Display for ParseKindError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ParseKindError {}
+impl core::error::Error for ParseKindError {}
 
 /**
 A [`Filter`] that matches events with a specific [`Kind`].

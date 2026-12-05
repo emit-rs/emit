@@ -19,8 +19,8 @@ implicit_rt = ["implicit_internal_rt"]
 implicit_internal_rt = []
 
 [dependencies.value-bag]
-version = "1.11"
-features = ["inline-i128", "inline-str", "seq"]
+version = "1.12"
+features = ["inline-i128", "inline-str", "seq", "error-core"]
 default-features = false
 
 [dependencies.unicode-ident]

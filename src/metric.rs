@@ -1432,8 +1432,7 @@ pub mod exp {
         }
     }
 
-    #[cfg(feature = "std")]
-    impl std::error::Error for ParsePointError {}
+    impl core::error::Error for ParsePointError {}
 
     /**
     A totally ordered value, representing a point within an exponential bucket.
@@ -1716,8 +1715,7 @@ pub mod exp {
                 }
             }
 
-            #[cfg(feature = "std")]
-            impl std::error::Error for ParseBucketSetError {}
+            impl core::error::Error for ParseBucketSetError {}
 
             /**
             A collection for buckets in an exponential histogram.

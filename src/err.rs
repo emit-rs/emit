@@ -2,7 +2,7 @@
 Utilities for working with the `err` well-known property.
 */
 
-use std::error::Error;
+use core::error::Error;
 
 /**
 Convert an error implementing `AsRef<dyn Error + 'static>` into an [`Error`].
