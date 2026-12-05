@@ -9,10 +9,10 @@ These are the technical API docs for `emit`. Also see [the guide](https://emit-r
 
 ```toml
 [dependencies.emit]
-version = "2.24.0"
+version = "2.25.0"
 
 [dependencies.emit_term]
-version = "2.24.0"
+version = "2.25.0"
 ```
 
 ```rust

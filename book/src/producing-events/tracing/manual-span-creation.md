@@ -2,9 +2,9 @@
 
 ## Creating `SpanGuard`s
 
-The `#[span]` attribute [includes a `guard` control parameter](./manual-span-completion.md) that gives you access to a [`SpanGuard`](https://docs.rs/emit/2.24.0/emit/span/struct.SpanGuard.html) to manually complete it. The `#[span]` attribute takes care of constructing the `SpanGuard` for you and ensuring any ambient span properties are active in the body of your annotated function. See [Manual span completion](./manual-span-completion.md) for more details.
+The `#[span]` attribute [includes a `guard` control parameter](./manual-span-completion.md) that gives you access to a [`SpanGuard`](https://docs.rs/emit/2.25.0/emit/span/struct.SpanGuard.html) to manually complete it. The `#[span]` attribute takes care of constructing the `SpanGuard` for you and ensuring any ambient span properties are active in the body of your annotated function. See [Manual span completion](./manual-span-completion.md) for more details.
 
-You can also create `SpanGuard`s manually with the [`span_guard!`](https://docs.rs/emit/2.24.0/emit/macro.span_guard.html) macro if you can't or don't want to use the `#[span]` attribute:
+You can also create `SpanGuard`s manually with the [`span_guard!`](https://docs.rs/emit/2.25.0/emit/macro.span_guard.html) macro if you can't or don't want to use the `#[span]` attribute:
 
 ```rust
 # extern crate emit;
@@ -17,11 +17,11 @@ frame.call(move || {
 })
 ```
 
-The `span_guard!` macro returns a tuple of [`SpanGuard`](https://docs.rs/emit/2.24.0/emit/span/struct.SpanGuard.html) for completing the span, and [`Frame`](https://docs.rs/emit/2.24.0/emit/frame/struct.Frame.html) for activating the span's ambient trace and span ids for correlation.
+The `span_guard!` macro returns a tuple of [`SpanGuard`](https://docs.rs/emit/2.25.0/emit/span/struct.SpanGuard.html) for completing the span, and [`Frame`](https://docs.rs/emit/2.25.0/emit/frame/struct.Frame.html) for activating the span's ambient trace and span ids for correlation.
 
-The syntax accepted by the `span_guard!` macro is the same as the [`#[span]`](https://docs.rs/emit/2.24.0/emit/attr.span.html) attribute.
+The syntax accepted by the `span_guard!` macro is the same as the [`#[span]`](https://docs.rs/emit/2.25.0/emit/attr.span.html) attribute.
 
-**Make sure you call [`SpanGuard::start`](https://docs.rs/emit/2.24.0/emit/span/struct.SpanGuard.html#method.start) in the closure in [`Frame::call`](https://docs.rs/emit/2.24.0/emit/frame/struct.Frame.html#method.call) or async block in [`Frame::in_future`](https://docs.rs/emit/2.24.0/emit/frame/struct.Frame.html#method.in_future)**. If you don't call `SpanGuard::start`, the span won't be emitted. If you don't call it within the frame, the span may be emitted early and without its ambient context.
+**Make sure you call [`SpanGuard::start`](https://docs.rs/emit/2.25.0/emit/span/struct.SpanGuard.html#method.start) in the closure in [`Frame::call`](https://docs.rs/emit/2.25.0/emit/frame/struct.Frame.html#method.call) or async block in [`Frame::in_future`](https://docs.rs/emit/2.25.0/emit/frame/struct.Frame.html#method.in_future)**. If you don't call `SpanGuard::start`, the span won't be emitted. If you don't call it within the frame, the span may be emitted early and without its ambient context.
 
 Using `SpanGuard`s is the recommended way to trace code with `emit`. It applies filtering for you, so the span is only created if it matches the configured filter. It also ensures a span is emitted even if the traced code panics or otherwise returns without explicitly completing.
 
@@ -110,11 +110,11 @@ emit::emit! {
 
 The call above shows the minimum set of [well-known span properties](./data-model.md) that are needed to treat an event as a span:
 
-- `extent` given explicitly as a [a time range](../../reference/events.md#time-range-extents), such as a [`Timer`](https://docs.rs/emit/2.24.0/emit/timer/struct.Timer.html), or `Range<Timestamp>`.
+- `extent` given explicitly as a [a time range](../../reference/events.md#time-range-extents), such as a [`Timer`](https://docs.rs/emit/2.25.0/emit/timer/struct.Timer.html), or `Range<Timestamp>`.
 - `evt_kind` with the value `"span"`.
-- `trace_id` and `span_id` with a formatted or structured [`TraceId`](https://docs.rs/emit/2.24.0/emit/span/struct.TraceId.html) and [`SpanId`](https://docs.rs/emit/2.24.0/emit/span/struct.SpanId.html).
+- `trace_id` and `span_id` with a formatted or structured [`TraceId`](https://docs.rs/emit/2.25.0/emit/span/struct.TraceId.html) and [`SpanId`](https://docs.rs/emit/2.25.0/emit/span/struct.SpanId.html).
 
-`emit` also defines a [`Span`](https://docs.rs/emit/2.24.0/emit/span/struct.Span.html) type, which are a kind of [`Event`](https://docs.rs/emit/2.24.0/emit/struct.Event.html) specialized for spans in a distributed trace. You can construct a `Span` event manually:
+`emit` also defines a [`Span`](https://docs.rs/emit/2.25.0/emit/span/struct.Span.html) type, which are a kind of [`Event`](https://docs.rs/emit/2.25.0/emit/struct.Event.html) specialized for spans in a distributed trace. You can construct a `Span` event manually:
 
 ```rust
 # extern crate emit;

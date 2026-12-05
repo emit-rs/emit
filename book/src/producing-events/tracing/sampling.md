@@ -6,7 +6,7 @@ Sampling and [propagation](./propagating-across-services.md) are tied together. 
 
 ## Using `emit_traceparent` for sampling
 
-[`emit_traceparent`](https://docs.rs/emit_traceparent/2.24.0/emit_traceparent/) is a library that implements trace sampling and propagation. Using `setup_with_sampler`, you can configure `emit` with a function that's run at the start of each trace to determine whether to emit it or not. Any other diagnostics produced within an unsampled trace will still be emitted, but won't be associated with that trace.
+[`emit_traceparent`](https://docs.rs/emit_traceparent/2.25.0/emit_traceparent/) is a library that implements trace sampling and propagation. Using `setup_with_sampler`, you can configure `emit` with a function that's run at the start of each trace to determine whether to emit it or not. Any other diagnostics produced within an unsampled trace will still be emitted, but won't be associated with that trace.
 
 This example is a simple sampler that includes one in every 10 traces:
 
@@ -87,7 +87,7 @@ fn main() {
 }
 ```
 
-If you're managing your span context manually, you can also construct unsampled spans by passing the `ctxt_discard` [well-known property](https://docs.rs/emit/2.24.0/emit/well_known/index.html) when adding context:
+If you're managing your span context manually, you can also construct unsampled spans by passing the `ctxt_discard` [well-known property](https://docs.rs/emit/2.25.0/emit/well_known/index.html) when adding context:
 
 ```rust
 # extern crate emit;
