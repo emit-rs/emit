@@ -436,8 +436,7 @@ impl fmt::Display for ParseIdError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ParseIdError {}
+impl core::error::Error for ParseIdError {}
 
 /**
 A diagnostic event that represents a span in a distributed trace.
@@ -886,8 +885,7 @@ impl fmt::Display for ParseKindError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ParseKindError {}
+impl core::error::Error for ParseKindError {}
 
 /**
 A hint about the way a span and its child are linked.
@@ -1155,8 +1153,7 @@ impl fmt::Display for ParseLinkError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ParseLinkError {}
+impl core::error::Error for ParseLinkError {}
 
 #[cfg(feature = "alloc")]
 pub mod span_link_set {
@@ -1188,8 +1185,7 @@ pub mod span_link_set {
         }
     }
 
-    #[cfg(feature = "std")]
-    impl std::error::Error for ParseSpanLinkSetError {}
+    impl core::error::Error for ParseSpanLinkSetError {}
 
     /**
     A collection of [`SpanLink`]s.
@@ -2975,19 +2971,11 @@ pub mod completion {
         }
     }
 
-    #[cfg(feature = "std")]
-    impl std::error::Error for PanicError {}
+    impl core::error::Error for PanicError {}
 
     impl ToValue for PanicError {
         fn to_value(&self) -> Value<'_> {
-            #[cfg(feature = "std")]
-            {
-                Value::capture_error(self)
-            }
-            #[cfg(not(feature = "std"))]
-            {
-                Value::capture_display(self)
-            }
+            Value::capture_error(self)
         }
     }
 

@@ -109,9 +109,8 @@ impl<'v> Value<'v> {
     /**
     Capture an error.
     */
-    #[cfg(feature = "std")]
     #[track_caller]
-    pub fn capture_error(value: &'v (impl std::error::Error + 'static)) -> Self {
+    pub fn capture_error(value: &'v (impl core::error::Error + 'static)) -> Self {
         Value(value_bag::ValueBag::capture_error(value))
     }
 
@@ -211,8 +210,7 @@ impl<'v> Value<'v> {
     /**
     Try get a borrowed error value.
     */
-    #[cfg(feature = "std")]
-    pub fn to_borrowed_error(&self) -> Option<&'v (dyn std::error::Error + 'static)> {
+    pub fn to_borrowed_error(&self) -> Option<&'v (dyn core::error::Error + 'static)> {
         self.0.to_borrowed_error()
     }
 
@@ -240,27 +238,23 @@ impl<'v> fmt::Debug for Value<'v> {
 
 impl<'v> fmt::Display for Value<'v> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        #[cfg(feature = "std")]
-        {
-            /*
-            If the value is an error then display it along with its root cause.
+        /*
+        If the value is an error then display it along with its root cause.
 
-            Rust errors are typically a chain of fragments, becoming more specific as they get closer
-            to the original failure. We display both the top and the bottom of the chain here so
-            the result is more likely to be useful.
-            */
+        Rust errors are typically a chain of fragments, becoming more specific as they get closer
+        to the original failure. We display both the top and the bottom of the chain here so
+        the result is more likely to be useful.
+        */
 
-            use std::iter;
+        use core::iter;
 
-            if let Some(err) = self.to_borrowed_error() {
-                return if let Some(root) =
-                    iter::successors(err.source(), |ref err| err.source()).last()
-                {
-                    write!(f, "{err} ({root})")
-                } else {
-                    fmt::Display::fmt(err, f)
-                };
-            }
+        if let Some(err) = self.to_borrowed_error() {
+            return if let Some(root) = iter::successors(err.source(), |ref err| err.source()).last()
+            {
+                write!(f, "{err} ({root})")
+            } else {
+                fmt::Display::fmt(err, f)
+            };
         }
 
         fmt::Display::fmt(&self.0, f)
@@ -449,15 +443,13 @@ impl ToValue for dyn fmt::Display {
     }
 }
 
-#[cfg(feature = "std")]
-impl ToValue for dyn std::error::Error + 'static {
+impl ToValue for dyn core::error::Error + 'static {
     fn to_value(&self) -> Value<'_> {
         Value(value_bag::ValueBag::from_dyn_error(self))
     }
 }
 
-#[cfg(feature = "std")]
-impl<'v> FromValue<'v> for &'v (dyn std::error::Error + 'static) {
+impl<'v> FromValue<'v> for &'v (dyn core::error::Error + 'static) {
     fn from_value(value: Value<'v>) -> Option<Self> {
         value.to_borrowed_error()
     }
@@ -705,7 +697,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "std")]
     #[test]
     fn error_display() {
         #[derive(Debug)]
@@ -720,11 +711,11 @@ mod tests {
             }
         }
 
-        impl std::error::Error for Error {
-            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        impl core::error::Error for Error {
+            fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
                 self.source
                     .as_ref()
-                    .map(|err| &**err as &(dyn std::error::Error + 'static))
+                    .map(|err| &**err as &(dyn core::error::Error + 'static))
             }
         }
 

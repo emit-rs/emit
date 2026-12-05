@@ -511,8 +511,7 @@ impl fmt::Display for ParseTimestampError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ParseTimestampError {}
+impl core::error::Error for ParseTimestampError {}
 
 fn parse_rfc3339(fmt: &str) -> Result<Timestamp, ParseTimestampError> {
     fn utf8(fmt: &[u8]) -> Result<&str, ParseTimestampError> {

@@ -213,8 +213,7 @@ impl fmt::Display for ParseLevelError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ParseLevelError {}
+impl core::error::Error for ParseLevelError {}
 
 impl ToValue for Level {
     fn to_value(&self) -> Value<'_> {

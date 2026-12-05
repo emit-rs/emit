@@ -230,8 +230,7 @@ impl fmt::Display for InvalidPathError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for InvalidPathError {}
+impl core::error::Error for InvalidPathError {}
 
 /**
 The result of [`Path::segments`].
