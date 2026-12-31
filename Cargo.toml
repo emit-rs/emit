@@ -2,6 +2,7 @@
 members = [
     "core",
     "batcher",
+    "benches",
     "traceparent",
     "emitter/term",
     "emitter/file",
@@ -33,6 +34,8 @@ keywords = ["logging", "tracing", "metrics", "observability"]
 categories = ["development-tools::debugging"]
 edition = "2024"
 exclude = ["asset", "book", ".github", ".cargo"]
+# `benches` is its own crate, not a set of bench targets for this one
+autobenches = false
 
 [package.metadata.docs.rs]
 features = ["std", "rand", "sval", "serde", "implicit_rt", "implicit_internal_rt"]

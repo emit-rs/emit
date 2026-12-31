@@ -1,0 +1,38 @@
+[package]
+name = "emit_benches"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[features]
+sval = ["emit/sval"]
+serde = ["emit/serde"]
+
+[lib]
+bench = false
+
+[[bench]]
+name = "micro"
+harness = false
+
+[[bench]]
+name = "pipeline"
+harness = false
+
+[[bench]]
+name = "counts"
+harness = false
+
+[dependencies.emit]
+path = "../"
+
+[dependencies.emit_batcher]
+path = "../batcher"
+
+[dependencies.emit_traceparent]
+path = "../traceparent"
+
+[dependencies.criterion]
+version = "0.8"
+default-features = false
+features = ["cargo_bench_support"]

@@ -1,0 +1,26 @@
+name: benches
+
+on: [push, pull_request]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@8e5e7e5ab8b370d6c329ec480221332ada57f0ab
+
+      - name: Install Rust toolchain
+        run: rustup default nightly
+
+      # Run each benchmark once to make sure it works, without measuring it
+      - name: Micro
+        run: cargo bench -p emit_benches --bench micro -- --test
+
+      - name: Pipeline
+        run: cargo bench -p emit_benches --bench pipeline -- --test
+
+      - name: Counts
+        run: cargo bench -p emit_benches --bench counts
