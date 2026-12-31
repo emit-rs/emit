@@ -1,7 +1,7 @@
 fn main() {
-    let mut criterion = emit_benches::criterion();
+    let mut criterion = emit_bench::criterion();
 
-    emit_benches::micro::all(&mut criterion);
+    emit_bench::micro::all(&mut criterion);
 
     criterion.final_summary();
 }
