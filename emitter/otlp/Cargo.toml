@@ -13,7 +13,7 @@ exclude = ["test"]
 [features]
 default = ["tls", "gzip", "web"]
 gzip = ["dep:flate2"]
-tls = ["dep:tokio-rustls", "dep:rustls-native-certs"]
+tls = ["dep:tokio-rustls", "dep:rustls", "dep:rustls-native-certs"]
 tls-native = ["tls", "dep:tokio-native-tls", "dep:native-tls"]
 web = ["emit/web", "emit_batcher/web", "wasm-bindgen", "wasm-bindgen-futures", "js-sys"]
 
@@ -72,7 +72,13 @@ features = ["client", "http1", "http2"]
 version = "0.26"
 optional = true
 default-features = false
-features = ["ring"]
+features = ["aws_lc_rs"]
+
+[target.'cfg(not(all(target_arch = "wasm32", target_vendor = "unknown", target_os = "unknown")))'.dependencies.rustls]
+version = "0.23.22"
+optional = true
+default-features = false
+features = ["std", "aws_lc_rs", "prefer-post-quantum"]
 
 [target.'cfg(not(all(target_arch = "wasm32", target_vendor = "unknown", target_os = "unknown")))'.dependencies.rustls-native-certs]
 version = "0.8"

@@ -13,12 +13,6 @@ use std::{
     time::Duration,
 };
 
-use hyper::{
-    Method, Request,
-    body::{self, Body, Frame, SizeHint},
-    client::conn::{http1, http2},
-};
-
 use crate::{
     Error,
     client::http::{
@@ -28,6 +22,11 @@ use crate::{
     data::EncodedPayload,
     internal_metrics::InternalMetrics,
     telemetry_sdk_name, telemetry_sdk_version,
+};
+use hyper::{
+    Method, Request,
+    body::{self, Body, Frame, SizeHint},
+    client::conn::{http1, http2},
 };
 
 static USER_AGENT: LazyLock<String> =
@@ -136,7 +135,7 @@ async fn tls_handshake(
         Error::new(format_args!("could not extract a DNS name from {uri}"), e)
     })?;
 
-    let conn = TlsConnector::from(tls_client_config(metrics, version));
+    let conn = TlsConnector::from(tls_client_config(metrics, version)?);
 
     let io = conn.connect(domain, io).await.map_err(|e| {
         metrics.transport_conn_tls_failed.increment();
@@ -156,10 +155,10 @@ Get the shared `rustls` configuration for connections speaking `version`.
 fn tls_client_config(
     metrics: &InternalMetrics,
     version: HttpVersion,
-) -> Arc<tokio_rustls::rustls::ClientConfig> {
+) -> Result<Arc<rustls::ClientConfig>, Error> {
     use std::sync::OnceLock;
 
-    use tokio_rustls::rustls;
+    use rustls::crypto::{CryptoProvider, aws_lc_rs};
 
     // Cache and re-use configuration across connections; it's expensive to produce
     static HTTP1: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
@@ -170,32 +169,43 @@ fn tls_client_config(
         HttpVersion::Http2 => &HTTP2,
     };
 
-    slot.get_or_init(|| {
-        let mut root_store = rustls::RootCertStore::empty();
+    if let Some(config) = slot.get() {
+        return Ok(config.clone());
+    }
 
-        let certs = rustls_native_certs::load_native_certs();
+    let mut root_store = rustls::RootCertStore::empty();
 
-        if !certs.errors.is_empty() {
+    let certs = rustls_native_certs::load_native_certs();
+
+    if !certs.errors.is_empty() {
+        metrics.transport_conn_tls_failed.increment();
+
+        for err in certs.errors {
+            emit::warn!(rt: emit::runtime::internal(), "failed to load native certificate: {err}");
+        }
+    }
+
+    for cert in certs.certs {
+        let _ = root_store.add(cert);
+    }
+
+    let provider = CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(aws_lc_rs::default_provider()));
+
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| {
             metrics.transport_conn_tls_failed.increment();
 
-            for err in certs.errors {
-                emit::warn!(rt: emit::runtime::internal(), "failed to load native certificate: {err}");
-            }
-        }
+            Error::new("failed to configure TLS", e)
+        })?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
 
-        for cert in certs.certs {
-            let _ = root_store.add(cert);
-        }
+    config.alpn_protocols = vec![alpn_protocol(version).into()];
 
-        let mut config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-
-        config.alpn_protocols = vec![alpn_protocol(version).into()];
-
-        Arc::new(config)
-    })
-    .clone()
+    Ok(slot.get_or_init(|| Arc::new(config)).clone())
 }
 
 async fn http_handshake(
@@ -621,6 +631,19 @@ mod tests {
     use super::*;
 
     use crate::data::{Json, RawEncoder};
+
+    #[test]
+    #[cfg(all(feature = "tls", not(feature = "tls-native")))]
+    fn tls_prefers_post_quantum_key_exchange() {
+        use tokio_rustls::rustls::NamedGroup;
+
+        let config = tls_client_config(&InternalMetrics::default(), HttpVersion::Http1).unwrap();
+
+        assert_eq!(
+            NamedGroup::X25519MLKEM768,
+            config.crypto_provider().kx_groups[0].name()
+        );
+    }
 
     #[test]
     fn http1_request_target_is_origin_form() {
