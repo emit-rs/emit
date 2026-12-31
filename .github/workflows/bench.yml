@@ -1,0 +1,25 @@
+name: bench
+
+on: [push, pull_request]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@8e5e7e5ab8b370d6c329ec480221332ada57f0ab
+
+      - name: Install Rust toolchain
+        run: rustup default nightly
+
+      - name: Micro
+        run: cargo bench -p emit_bench --bench micro -- --test
+
+      - name: Pipeline
+        run: cargo bench -p emit_bench --bench pipeline -- --test
+
+      - name: Counts
+        run: cargo bench -p emit_bench --bench counts

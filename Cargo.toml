@@ -20,6 +20,7 @@ members = [
     "examples/metric_prometheus",
     "examples/high_volume",
     "test/ui",
+    "bench",
 ]
 
 [package]
