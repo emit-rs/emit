@@ -875,6 +875,900 @@ impl<'kv> FromProps<'kv> for SpanCtxt {
 }
 
 /**
+An active span in a distributed trace.
+
+## Creating active spans automatically
+
+This type is created by the [`macro@crate::span!`] macro with the `guard` control parameter, or with the [`macro@crate::new_span!`] macro.
+
+Call [`SpanGuard::complete_with`], or just drop the guard to complete it, passing the resulting [`Span`] to a [`Completion`].
+
+## Creating active spans manually
+
+The [`SpanGuard::new`] method can be used to construct a `SpanGuard` and [`Frame`] manually.
+
+Call [`SpanGuard::start`] in the closure of [`Frame::call`] or async block of [`Frame::in_future`] on the returned [`Frame`] to begin the span. Once the span is started, it will complete automatically on drop, or manually through [`SpanGuard::complete`].
+
+**Make sure you pass ownership of the returned `SpanGuard` into the closure in [`Frame::call`] or async block in [`Frame::in_future`]**. If you don't, the span will complete early, without its ambient context.
+*/
+pub struct SpanGuard<'a, T: Clock, P: Props, F: Completion> {
+    state: SpanGuardState<T>,
+    // `data` is `None` if the span is completed
+    data: Option<SpanGuardData<'a, P>>,
+    // `completion` is `None` if the span is disabled
+    completion: Option<F>,
+}
+
+struct SpanGuardData<'a, P: Props> {
+    mdl: Path<'a>,
+    props: P,
+}
+
+enum SpanGuardState<T: Clock> {
+    Initial(T),
+    Started(Timer<T>),
+    Completed,
+}
+
+impl<T: Clock> SpanGuardState<T> {
+    fn take(&mut self) -> Self {
+        mem::replace(self, SpanGuardState::Completed)
+    }
+}
+
+impl<'a, T: Clock, P: Props, F: Completion> Drop for SpanGuard<'a, T, P, F> {
+    fn drop(&mut self) {
+        self.complete_default();
+    }
+}
+
+impl<'a, 'b, P: Props, E: Emitter, C: Ctxt, T: Clock>
+    SpanGuard<'a, &'b T, P, completion::Default<'a, &'b E, &'b C, Level>>
+{
+    /**
+    Create a new active span.
+
+    This method defers to [`SpanGuard::new`], using the components of the given [`Runtime`]. See the docs for [`SpanGuard::new`] for details on using the returned [`SpanGuard`] and [`Frame`].
+    */
+    pub fn from_runtime<F: Filter, R: Rng>(
+        rt: &'b Runtime<E, F, C, T, R>,
+        ctxt_props: impl Props,
+        span_mdl: impl Into<Path<'a>>,
+        span_props: P,
+    ) -> (Self, Frame<&'b C>) {
+        Self::new(
+            rt.filter(),
+            rt.ctxt(),
+            rt.clock(),
+            rt.rng(),
+            completion::default(rt.emitter(), rt.ctxt()),
+            ctxt_props,
+            span_mdl,
+            span_props,
+        )
+    }
+}
+
+impl<'a, T: Clock, P: Props, F: Completion> SpanGuard<'a, T, P, F> {
+    /**
+    Create a new active span.
+
+    This method takes a number of parameters to construct a span. They are:
+
+    - `filter`, `ctxt`, `clock`, `rng`: These typically come from a [`crate::runtime::Runtime`], like [`crate::runtime::shared`].
+    - `completion`: A [`Completion`] that will be used by default when the returned `SpanGuard` is completed.
+    - `ctxt_props`: A set of [`Props`] that will be pushed to the ambient context.
+    - `span_mdl`, `span_props`: The input parameters to [`Span::new`] used to construct a span when the guard is completed.
+
+    This method constructs a span based on the input properties and current context as follows:
+
+    - A [`SpanCtxt`] for the span is generated using [`SpanCtxt::new_child`].
+    - The filter is checked to see if the span should be enabled or disabled. The event passed to the filter is a [`Span`] carrying the generated span context, as well as `ctxt_props` and `span_props`, but without an extent.
+
+    This method returns a tuple of a `SpanGuard` for starting and completing the span, and a [`Frame`] carrying the generated [`SpanCtxt`] and `ctxt_props`.
+
+    Call [`SpanGuard::start`] in the closure of [`Frame::call`] or async block of [`Frame::in_future`] on the returned [`Frame`] to begin the span. Once the span is started, it will complete automatically on drop, or manually through [`SpanGuard::complete`].
+
+    **Make sure you pass ownership of the returned `SpanGuard` into the closure in [`Frame::call`] or async block in [`Frame::in_future`]**. If you don't, the span will complete early, without its ambient context.
+    */
+    pub fn new<C: Ctxt>(
+        filter: impl Filter,
+        ctxt: C,
+        clock: T,
+        rng: impl Rng,
+        completion: F,
+        ctxt_props: impl Props,
+        span_mdl: impl Into<Path<'a>>,
+        span_props: P,
+    ) -> (Self, Frame<C>) {
+        let span_mdl = span_mdl.into();
+        let span_ctxt = LazyCell::new(|| SpanCtxt::current(&ctxt).new_child(rng));
+        let span_filter_props = (&span_props).and_props(&ctxt_props).and_props(&span_ctxt);
+
+        let evt = Span::new(span_mdl.by_ref(), Empty, span_filter_props)
+            .with_tpl(START_TEMPLATE.by_ref());
+
+        // Check the pre-filter before attempting to construct a full event
+        if !filter.pre_matches(&evt) {
+            let frame = ctxt.open_push_for(
+                evt.map_props(|props| (KEY_CTXT_DISCARD, true).and_props(props)),
+                (&ctxt_props).and_props(&span_ctxt),
+            );
+
+            let guard = SpanGuard {
+                state: SpanGuardState::Initial(clock),
+                data: Some(SpanGuardData {
+                    mdl: span_mdl,
+                    props: span_props,
+                }),
+                completion: None,
+            };
+
+            let frame = Frame::from_parts(ctxt, frame);
+
+            return (guard, frame);
+        }
+
+        // Check whether the span should be by filtering on a dummy event
+        let is_enabled = ctxt.with_current(|current_ctxt_props| {
+            filter.matches(
+                &evt.to_event()
+                    .map_props(|props| props.and_props(current_ctxt_props)),
+            )
+        });
+
+        // Create a frame based on the same dummy event
+        let frame = if is_enabled {
+            ctxt.open_push_for(evt, (&ctxt_props).and_props(&span_ctxt))
+        } else {
+            ctxt.open_push_for(
+                evt.map_props(|props| (KEY_CTXT_DISCARD, true).and_props(props)),
+                (&ctxt_props).and_props(&span_ctxt),
+            )
+        };
+
+        // Construct our guard type over the completion
+        let guard = SpanGuard {
+            state: SpanGuardState::Initial(clock),
+            data: Some(SpanGuardData {
+                mdl: span_mdl,
+                props: span_props,
+            }),
+            completion: if is_enabled { Some(completion) } else { None },
+        };
+
+        let frame = Frame::from_parts(ctxt, frame);
+
+        (guard, frame)
+    }
+
+    /**
+    Start the span.
+
+    From this point the span can be completed by either dropping this value, or by calling [`SpanGuard::complete`].
+    */
+    pub fn start(&mut self) {
+        if self.is_enabled() {
+            let state = self.state.take();
+
+            let SpanGuardState::Initial(clock) = state else {
+                self.state = state;
+                return;
+            };
+
+            self.state = SpanGuardState::Started(Timer::start(clock));
+        }
+    }
+
+    /**
+    Whether the span will call its completion.
+
+    If the filter called in [`SpanGuard::start`] evaluated to `false` then this method will also return `false`.
+    */
+    pub fn is_enabled(&self) -> bool {
+        self.completion.is_some()
+    }
+
+    /**
+    Set the default completion that will be called when the span is dropped or [`SpanGuard::complete`] is called.
+
+    Note that the [`Span`] passed to the [`Completion`] *will not* include properties from the ambient context.
+    This means getting the [`SpanCtxt`] via [`Span::ctxt`] will likely return `None`.
+    You can pull the [`SpanCtxt`] from the ambient [`Ctxt`]
+    */
+    #[must_use = "this method returns a new `SpanGuard` that will be immediately dropped unless used"]
+    pub fn with_completion<U: Completion>(mut self, completion: U) -> SpanGuard<'a, T, P, U> {
+        // Ensure this guard won't complete on drop
+        self.completion.take();
+
+        SpanGuard {
+            state: self.state.take(),
+            data: self.data.take(),
+            completion: Some(completion),
+        }
+    }
+
+    /**
+    Set the module of the span.
+    */
+    #[must_use = "this method returns a new `SpanGuard` that will be immediately dropped unless used"]
+    pub fn with_mdl(mut self, mdl: impl Into<Path<'a>>) -> Self {
+        if let Some(ref mut data) = self.data {
+            data.mdl = mdl.into();
+        }
+        self
+    }
+
+    /**
+    Set the name of the span.
+    */
+    #[must_use = "this method returns a new `SpanGuard` that will be immediately dropped unless used"]
+    pub fn with_name(
+        self,
+        name: impl Into<Str<'a>>,
+    ) -> SpanGuard<'a, T, And<(&'static str, Str<'a>), P>, F> {
+        self.map_props(|props| (KEY_SPAN_NAME, name.into()).and_props(props))
+    }
+
+    /**
+    Set the kind of the span.
+    */
+    #[must_use = "this method returns a new `SpanGuard` that will be immediately dropped unless used"]
+    pub fn with_kind(
+        self,
+        kind: impl Into<SpanKind>,
+    ) -> SpanGuard<'a, T, And<(&'static str, SpanKind), P>, F> {
+        self.map_props(|props| (KEY_SPAN_KIND, kind.into()).and_props(props))
+    }
+
+    /**
+    Set the links of the span.
+    */
+    #[must_use = "this method returns a new `SpanGuard` that will be immediately dropped unless used"]
+    #[cfg(feature = "alloc")]
+    pub fn with_links(
+        self,
+        links: impl Into<SpanLinkSet>,
+    ) -> SpanGuard<'a, T, And<(&'static str, SpanLinkSet), P>, F> {
+        self.map_props(|props| (KEY_SPAN_LINKS, links.into()).and_props(props))
+    }
+
+    /**
+    Set the properties of the span.
+
+    If the span is disabled then this method is a no-op.
+    */
+    #[must_use = "this method returns a new `SpanGuard` that will be immediately dropped unless used"]
+    pub fn with_props<U: Props>(self, props: U) -> SpanGuard<'a, T, U, F> {
+        self.map_props(|_| props)
+    }
+
+    /**
+    Map the properties of the span.
+
+    If the span is disabled then this method is a no-op.
+    */
+    #[must_use = "this method returns a new `SpanGuard` that will be immediately dropped unless used"]
+    pub fn map_props<U: Props>(mut self, map: impl FnOnce(P) -> U) -> SpanGuard<'a, T, U, F> {
+        let data = self.data.take().map(|data| SpanGuardData {
+            mdl: data.mdl,
+            props: map(data.props),
+        });
+
+        SpanGuard {
+            state: self.state.take(),
+            data,
+            completion: self.completion.take(),
+        }
+    }
+
+    /**
+    Push a property onto the span.
+    */
+    #[must_use = "this method returns a new `SpanGuard` that will be immediately dropped unless used"]
+    pub fn push_prop<K: ToStr, V: ToValue>(
+        self,
+        key: K,
+        value: V,
+    ) -> SpanGuard<'a, T, And<(K, V), P>, F> {
+        self.push_props((key, value))
+    }
+
+    /**
+    Push a set of properties onto the span.
+    */
+    #[must_use = "this method returns a new `SpanGuard` that will be immediately dropped unless used"]
+    pub fn push_props<U: Props>(self, props: U) -> SpanGuard<'a, T, And<U, P>, F> {
+        self.map_props(|current| props.and_props(current))
+    }
+
+    /**
+    Get exclusive access to the properties of the span.
+
+    If the span is disabled this method will return `None`.
+    */
+    pub fn props_mut(&mut self) -> Option<&mut P> {
+        self.data.as_mut().map(|data| &mut data.props)
+    }
+
+    /**
+    Complete the span.
+
+    If the span is disabled then this method is a no-op and will return `false`.
+    */
+    pub fn complete(mut self) -> bool {
+        self.complete_default()
+    }
+
+    fn complete_default(&mut self) -> bool {
+        if let (SpanGuardState::Started(timer), Some(data), Some(completion)) =
+            (self.state.take(), self.data.take(), self.completion.take())
+        {
+            completion.complete(Span::new(data.mdl, timer, data.props));
+
+            true
+        } else {
+            false
+        }
+    }
+
+    /**
+    Complete the span with the given closure.
+
+    If the span is disabled then the `complete` closure won't be called and this method will return `false`.
+    */
+    pub fn complete_with(mut self, completion: impl Completion) -> bool {
+        if let (SpanGuardState::Started(timer), Some(data), Some(_)) =
+            (self.state.take(), self.data.take(), self.completion.take())
+        {
+            completion.complete(Span::new(data.mdl, timer, data.props));
+
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub mod completion {
+    /*!
+    The [`Completion`] type.
+
+    A [`Completion`] is a visitor for a [`Span`] that's called by a [`crate::span::SpanGuard`] when it completes.
+    */
+
+    use emit_core::{
+        ctxt::Ctxt,
+        emitter::Emitter,
+        empty::Empty,
+        event::ToEvent,
+        props::{ErasedProps, Props},
+        runtime::Runtime,
+        template::Template,
+        value::{ToValue, Value},
+        well_known::{KEY_ERR, KEY_LVL},
+    };
+
+    use crate::{level::Level, span::Span};
+
+    use core::fmt;
+
+    /**
+    A receiver of [`Span`]s as they're completed by [`crate::span::SpanGuard`]s.
+    */
+    pub trait Completion {
+        /**
+        Receive a completing span.
+        */
+        fn complete<P: Props>(&self, span: Span<P>);
+    }
+
+    impl<'a, C: Completion + ?Sized> Completion for &'a C {
+        fn complete<P: Props>(&self, span: Span<P>) {
+            (**self).complete(span)
+        }
+    }
+
+    impl Completion for Empty {
+        fn complete<P: Props>(&self, _: Span<P>) {}
+    }
+
+    /**
+    A default [`Completion`] that emits spans through an [`Emitter`].
+
+    This type is a more sophisticated variant of [`FromEmitter`] that will:
+
+    - Include ambient context from `C` on span events.
+    - Detect panics and assign an error if it observes one.
+
+    This type can be created directly, or via [`default`].
+    */
+    pub struct Default<'a, E, C, L = Level> {
+        emitter: E,
+        ctxt: C,
+        tpl: Option<Template<'a>>,
+        lvl: Option<L>,
+        panic_lvl: Option<L>,
+    }
+
+    impl<'a, E: Emitter, C: Ctxt, L: ToValue> Completion for Default<'a, E, C, L> {
+        fn complete<P: Props>(&self, span: Span<P>) {
+            fn is_panicking() -> bool {
+                #[cfg(feature = "std")]
+                {
+                    std::thread::panicking()
+                }
+                #[cfg(not(feature = "std"))]
+                {
+                    false
+                }
+            }
+
+            let completion_props = if is_panicking() {
+                [
+                    self.panic_lvl
+                        .as_ref()
+                        .map(|lvl| Value::from_any(lvl))
+                        .or_else(|| Some(Value::from_any(&Level::Error)))
+                        .map(|lvl| (KEY_LVL, lvl)),
+                    Some((KEY_ERR, Value::from_any(&PanicError::UNKNOWN))),
+                ]
+            } else {
+                [
+                    self.lvl
+                        .as_ref()
+                        .map(|lvl| Value::from_any(lvl))
+                        .map(|lvl| (KEY_LVL, lvl)),
+                    None,
+                ]
+            };
+
+            let tpl = self.tpl.as_ref().unwrap_or_else(|| span.tpl()).by_ref();
+
+            let evt = span
+                .to_event()
+                .with_tpl(tpl)
+                .map_props(|span_props| completion_props.and_props(span_props));
+
+            emit_core::emit(&self.emitter, Empty, &self.ctxt, Empty, evt);
+        }
+    }
+
+    impl<'a, 'b, E: Emitter, C: Ctxt, L> Default<'a, &'b E, &'b C, L> {
+        /**
+        Create a default completion from the given runtime.
+        */
+        pub fn from_runtime<F, T, R>(rt: &'b Runtime<E, F, C, T, R>) -> Self {
+            Self::new(rt.emitter(), rt.ctxt())
+        }
+    }
+
+    impl<'a, E, C, L> Default<'a, E, C, L> {
+        /**
+        Wrap the given emitter and context.
+        */
+        pub const fn new(emitter: E, ctxt: C) -> Self {
+            Default {
+                emitter,
+                ctxt,
+                tpl: None,
+                lvl: None,
+                panic_lvl: None,
+            }
+        }
+
+        /**
+        A level to assign to the span on completion.
+
+        If the completion is called outside of a panic, this level will be used.
+        */
+        pub fn with_lvl(self, lvl: L) -> Self {
+            Default {
+                emitter: self.emitter,
+                ctxt: self.ctxt,
+                tpl: self.tpl,
+                lvl: Some(lvl),
+                panic_lvl: self.panic_lvl,
+            }
+        }
+
+        /**
+        A level to assign to the span on completion during a panic.
+        */
+        pub fn with_panic_lvl(self, lvl: L) -> Self {
+            Default {
+                emitter: self.emitter,
+                ctxt: self.ctxt,
+                tpl: self.tpl,
+                lvl: self.lvl,
+                panic_lvl: Some(lvl),
+            }
+        }
+
+        /**
+        A template to use for the span on completion.
+        */
+        pub fn with_tpl<'b>(self, tpl: impl Into<Template<'b>>) -> Default<'b, E, C, L> {
+            Default {
+                emitter: self.emitter,
+                ctxt: self.ctxt,
+                tpl: Some(tpl.into()),
+                lvl: self.lvl,
+                panic_lvl: self.panic_lvl,
+            }
+        }
+    }
+
+    /**
+    Create a default [`Completion`] from an [`Emitter`] and [`Ctxt`].
+
+    On completion, a [`Span`] will be emitted as an event using [`Span::to_event`].
+
+    If the completion is called during a panic, it will attach an error to the span.
+    */
+    pub const fn default<'a, E: Emitter, C: Ctxt>(emitter: E, ctxt: C) -> Default<'a, E, C> {
+        Default::new(emitter, ctxt)
+    }
+
+    /**
+    Create a default [`Completion`] from a [`Runtime`].
+
+    On completion, a [`Span`] will be emitted as an event using [`Span::to_event`].
+
+    If the completion is called during a panic, it will attach an error to the span.
+    */
+    pub fn default_from_runtime<'a, 'b, E: Emitter, F, C: Ctxt, T, R>(
+        rt: &'b Runtime<E, F, C, T, R>,
+    ) -> Default<'a, &'b E, &'b C> {
+        Default::from_runtime(rt)
+    }
+
+    pub(crate) struct PanicError {
+        #[cfg(feature = "std")]
+        payload: Option<std::borrow::Cow<'static, str>>,
+        #[cfg(not(feature = "std"))]
+        payload: Option<&'static str>,
+    }
+
+    impl PanicError {
+        const UNKNOWN: Self = PanicError { payload: None };
+
+        #[cfg(feature = "std")]
+        pub(crate) fn extract(payload: &Box<dyn std::any::Any + Send>) -> Self {
+            if let Some(payload) = payload.downcast_ref::<&str>() {
+                return PanicError {
+                    payload: Some(std::borrow::Cow::Borrowed(payload)),
+                };
+            }
+
+            if let Some(payload) = payload.downcast_ref::<std::string::String>() {
+                return PanicError {
+                    payload: Some(std::borrow::Cow::Owned(payload.clone())),
+                };
+            }
+
+            PanicError { payload: None }
+        }
+
+        pub(crate) fn get(&self) -> &str {
+            let Some(ref payload) = self.payload else {
+                return "panicked";
+            };
+
+            payload
+        }
+    }
+
+    impl fmt::Debug for PanicError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            fmt::Debug::fmt(self.get(), f)
+        }
+    }
+
+    impl fmt::Display for PanicError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            fmt::Display::fmt(self.get(), f)
+        }
+    }
+
+    impl core::error::Error for PanicError {}
+
+    impl ToValue for PanicError {
+        fn to_value(&self) -> Value<'_> {
+            Value::capture_error(self)
+        }
+    }
+
+    /**
+    A [`Completion`] from an [`Emitter`].
+
+    On completion, a [`Span`] will be emitted as an event using [`Span::to_event`].
+
+    This type can be created directly, or via [`from_emitter`].
+    */
+    pub struct FromEmitter<E>(E);
+
+    impl<E: Emitter> Completion for FromEmitter<E> {
+        fn complete<P: Props>(&self, span: Span<P>) {
+            self.0.emit(span)
+        }
+    }
+
+    impl<E> FromEmitter<E> {
+        /**
+        Wrap the given emitter.
+        */
+        pub const fn new(emitter: E) -> Self {
+            FromEmitter(emitter)
+        }
+    }
+
+    /**
+    Create a [`Completion`] from an [`Emitter`].
+
+    On completion, a [`Span`] will be emitted as an event using [`Span::to_event`].
+    */
+    pub const fn from_emitter<E: Emitter>(emitter: E) -> FromEmitter<E> {
+        FromEmitter(emitter)
+    }
+
+    /**
+    A [`Completion`] from a function.
+
+    This type can be created directly, or via [`from_fn`].
+    */
+    pub struct FromFn<F = fn(Span<&dyn ErasedProps>)>(F);
+
+    /**
+    Create a [`Completion`] from a function.
+    */
+    pub const fn from_fn<F: Fn(Span<&dyn ErasedProps>)>(f: F) -> FromFn<F> {
+        FromFn(f)
+    }
+
+    impl<F> FromFn<F> {
+        /**
+        Wrap the given completion function.
+        */
+        pub const fn new(completion: F) -> FromFn<F> {
+            FromFn(completion)
+        }
+    }
+
+    impl<F: Fn(Span<&dyn ErasedProps>)> Completion for FromFn<F> {
+        fn complete<P: Props>(&self, span: Span<P>) {
+            (self.0)(span.erase())
+        }
+    }
+
+    mod internal {
+        use super::*;
+
+        pub trait DispatchCompletion {
+            fn dispatch_complete(&self, span: Span<&dyn ErasedProps>);
+        }
+
+        pub trait SealedCompletion {
+            fn erase_completion(&self) -> crate::internal::Erased<&dyn DispatchCompletion>;
+        }
+    }
+
+    /**
+    An object-safe [`Completion`].
+
+    A `dyn ErasedCompletion` can be treated as `impl Completion`.
+    */
+    pub trait ErasedCompletion: internal::SealedCompletion {}
+
+    impl<T: Completion> ErasedCompletion for T {}
+
+    impl<T: Completion> internal::SealedCompletion for T {
+        fn erase_completion(&self) -> crate::internal::Erased<&dyn internal::DispatchCompletion> {
+            crate::internal::Erased(self)
+        }
+    }
+
+    impl<T: Completion> internal::DispatchCompletion for T {
+        fn dispatch_complete(&self, span: Span<&dyn ErasedProps>) {
+            self.complete(span)
+        }
+    }
+
+    impl<'a> Completion for dyn ErasedCompletion + 'a {
+        fn complete<P: Props>(&self, span: Span<P>) {
+            self.erase_completion().0.dispatch_complete(span.erase())
+        }
+    }
+
+    impl<'a> Completion for dyn ErasedCompletion + Send + Sync + 'a {
+        fn complete<P: Props>(&self, span: Span<P>) {
+            (self as &(dyn ErasedCompletion + 'a)).complete(span)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::Cell;
+
+        use emit_core::{emitter, path::Path};
+
+        #[test]
+        fn from_fn_completion() {
+            let called = Cell::new(false);
+
+            let completion = from_fn(|span| {
+                assert_eq!("test", span.name().unwrap());
+
+                called.set(true);
+            });
+
+            completion.complete(Span::new(
+                Path::new_raw("test"),
+                Empty,
+                ("span_name", "test"),
+            ));
+
+            assert!(called.get());
+        }
+
+        #[test]
+        fn erased_completion() {
+            let called = Cell::new(false);
+
+            let completion = from_fn(|span| {
+                assert_eq!("test", span.name().unwrap());
+
+                called.set(true);
+            });
+
+            let completion = &completion as &dyn ErasedCompletion;
+
+            completion.complete(Span::new(
+                Path::new_raw("test"),
+                Empty,
+                ("span_name", "test"),
+            ));
+
+            assert!(called.get());
+        }
+
+        #[test]
+        fn default_completion() {
+            let called = Cell::new(false);
+
+            let completion = default(
+                emitter::from_fn(|_| {
+                    called.set(true);
+                }),
+                Empty,
+            );
+
+            completion.complete(Span::new(Path::new_raw("test"), Empty, Empty));
+
+            assert!(called.get());
+        }
+
+        #[test]
+        fn default_completion_from_runtime() {
+            let called = Cell::new(false);
+
+            let rt = Runtime::default().with_emitter(emitter::from_fn(|_| {
+                called.set(true);
+            }));
+
+            let completion = default_from_runtime(&rt);
+
+            completion.complete(Span::new(Path::new_raw("test"), Empty, Empty));
+
+            assert!(called.get());
+        }
+
+        #[test]
+        fn default_completion_uses_lvl() {
+            let called = Cell::new(false);
+
+            let completion = default(
+                emitter::from_fn(|evt| {
+                    assert_eq!(Level::Info, evt.props().pull("lvl").unwrap());
+
+                    called.set(true);
+                }),
+                Empty,
+            )
+            .with_lvl(Level::Info);
+
+            completion.complete(Span::new(Path::new_raw("test"), Empty, Empty));
+
+            assert!(called.get());
+        }
+
+        #[test]
+        fn default_completion_uses_tpl() {
+            let called = Cell::new(false);
+
+            let completion = default(
+                emitter::from_fn(|evt| {
+                    assert_eq!("test template", evt.msg().to_string());
+
+                    called.set(true);
+                }),
+                Empty,
+            )
+            .with_lvl(Level::Info)
+            .with_tpl(Template::literal("test template"));
+
+            completion.complete(Span::new(Path::new_raw("test"), Empty, Empty));
+
+            assert!(called.get());
+        }
+
+        #[cfg(feature = "std")]
+        #[cfg(not(target_arch = "wasm32"))]
+        struct Guard<T: Completion>(T);
+
+        #[cfg(feature = "std")]
+        #[cfg(not(target_arch = "wasm32"))]
+        impl<T: Completion> Drop for Guard<T> {
+            fn drop(&mut self) {
+                self.0
+                    .complete(Span::new(Path::new_raw("test"), Empty, Empty));
+            }
+        }
+
+        #[test]
+        #[cfg(feature = "std")]
+        #[cfg(not(target_arch = "wasm32"))]
+        fn default_completion_detects_panics() {
+            let called = Cell::new(false);
+
+            let completion = default(
+                emitter::from_fn(|evt| {
+                    assert_eq!(Level::Error, evt.props().pull("lvl").unwrap());
+                    assert!(evt.props().get("err").is_some());
+
+                    called.set(true);
+                }),
+                Empty,
+            );
+
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _guard = Guard(completion);
+
+                panic!("explicit panic")
+            }));
+
+            assert!(called.get());
+        }
+
+        #[test]
+        #[cfg(feature = "std")]
+        #[cfg(not(target_arch = "wasm32"))]
+        fn default_completion_uses_panic_lvl() {
+            let called = Cell::new(false);
+
+            let completion = default(
+                emitter::from_fn(|evt| {
+                    assert_eq!(Level::Warn, evt.props().pull("lvl").unwrap());
+
+                    called.set(true);
+                }),
+                Empty,
+            )
+            .with_panic_lvl(Level::Warn);
+
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _guard = Guard(completion);
+
+                panic!("explicit panic")
+            }));
+
+            assert!(called.get());
+        }
+    }
+}
+
+/**
 An error encountered attempting to parse a [`TraceId`] or [`SpanId`].
 */
 #[derive(Debug)]
@@ -2391,900 +3285,6 @@ pub mod span_link_set {
 
 #[cfg(feature = "alloc")]
 pub use self::span_link_set::SpanLinkSet;
-
-/**
-An active span in a distributed trace.
-
-## Creating active spans automatically
-
-This type is created by the [`macro@crate::span!`] macro with the `guard` control parameter, or with the [`macro@crate::new_span!`] macro.
-
-Call [`SpanGuard::complete_with`], or just drop the guard to complete it, passing the resulting [`Span`] to a [`Completion`].
-
-## Creating active spans manually
-
-The [`SpanGuard::new`] method can be used to construct a `SpanGuard` and [`Frame`] manually.
-
-Call [`SpanGuard::start`] in the closure of [`Frame::call`] or async block of [`Frame::in_future`] on the returned [`Frame`] to begin the span. Once the span is started, it will complete automatically on drop, or manually through [`SpanGuard::complete`].
-
-**Make sure you pass ownership of the returned `SpanGuard` into the closure in [`Frame::call`] or async block in [`Frame::in_future`]**. If you don't, the span will complete early, without its ambient context.
-*/
-pub struct SpanGuard<'a, T: Clock, P: Props, F: Completion> {
-    state: SpanGuardState<T>,
-    // `data` is `None` if the span is completed
-    data: Option<SpanGuardData<'a, P>>,
-    // `completion` is `None` if the span is disabled
-    completion: Option<F>,
-}
-
-struct SpanGuardData<'a, P: Props> {
-    mdl: Path<'a>,
-    props: P,
-}
-
-enum SpanGuardState<T: Clock> {
-    Initial(T),
-    Started(Timer<T>),
-    Completed,
-}
-
-impl<T: Clock> SpanGuardState<T> {
-    fn take(&mut self) -> Self {
-        mem::replace(self, SpanGuardState::Completed)
-    }
-}
-
-impl<'a, T: Clock, P: Props, F: Completion> Drop for SpanGuard<'a, T, P, F> {
-    fn drop(&mut self) {
-        self.complete_default();
-    }
-}
-
-impl<'a, 'b, P: Props, E: Emitter, C: Ctxt, T: Clock>
-    SpanGuard<'a, &'b T, P, completion::Default<'a, &'b E, &'b C, Level>>
-{
-    /**
-    Create a new active span.
-
-    This method defers to [`SpanGuard::new`], using the components of the given [`Runtime`]. See the docs for [`SpanGuard::new`] for details on using the returned [`SpanGuard`] and [`Frame`].
-    */
-    pub fn from_runtime<F: Filter, R: Rng>(
-        rt: &'b Runtime<E, F, C, T, R>,
-        ctxt_props: impl Props,
-        span_mdl: impl Into<Path<'a>>,
-        span_props: P,
-    ) -> (Self, Frame<&'b C>) {
-        Self::new(
-            rt.filter(),
-            rt.ctxt(),
-            rt.clock(),
-            rt.rng(),
-            completion::default(rt.emitter(), rt.ctxt()),
-            ctxt_props,
-            span_mdl,
-            span_props,
-        )
-    }
-}
-
-impl<'a, T: Clock, P: Props, F: Completion> SpanGuard<'a, T, P, F> {
-    /**
-    Create a new active span.
-
-    This method takes a number of parameters to construct a span. They are:
-
-    - `filter`, `ctxt`, `clock`, `rng`: These typically come from a [`crate::runtime::Runtime`], like [`crate::runtime::shared`].
-    - `completion`: A [`Completion`] that will be used by default when the returned `SpanGuard` is completed.
-    - `ctxt_props`: A set of [`Props`] that will be pushed to the ambient context.
-    - `span_mdl`, `span_props`: The input parameters to [`Span::new`] used to construct a span when the guard is completed.
-
-    This method constructs a span based on the input properties and current context as follows:
-
-    - A [`SpanCtxt`] for the span is generated using [`SpanCtxt::new_child`].
-    - The filter is checked to see if the span should be enabled or disabled. The event passed to the filter is a [`Span`] carrying the generated span context, as well as `ctxt_props` and `span_props`, but without an extent.
-
-    This method returns a tuple of a `SpanGuard` for starting and completing the span, and a [`Frame`] carrying the generated [`SpanCtxt`] and `ctxt_props`.
-
-    Call [`SpanGuard::start`] in the closure of [`Frame::call`] or async block of [`Frame::in_future`] on the returned [`Frame`] to begin the span. Once the span is started, it will complete automatically on drop, or manually through [`SpanGuard::complete`].
-
-    **Make sure you pass ownership of the returned `SpanGuard` into the closure in [`Frame::call`] or async block in [`Frame::in_future`]**. If you don't, the span will complete early, without its ambient context.
-    */
-    pub fn new<C: Ctxt>(
-        filter: impl Filter,
-        ctxt: C,
-        clock: T,
-        rng: impl Rng,
-        completion: F,
-        ctxt_props: impl Props,
-        span_mdl: impl Into<Path<'a>>,
-        span_props: P,
-    ) -> (Self, Frame<C>) {
-        let span_mdl = span_mdl.into();
-        let span_ctxt = LazyCell::new(|| SpanCtxt::current(&ctxt).new_child(rng));
-        let span_filter_props = (&span_props).and_props(&ctxt_props).and_props(&span_ctxt);
-
-        let evt = Span::new(span_mdl.by_ref(), Empty, span_filter_props)
-            .with_tpl(START_TEMPLATE.by_ref());
-
-        // Check the pre-filter before attempting to construct a full event
-        if !filter.pre_matches(&evt) {
-            let frame = ctxt.open_push_for(
-                evt.map_props(|props| (KEY_CTXT_DISCARD, true).and_props(props)),
-                (&ctxt_props).and_props(&span_ctxt),
-            );
-
-            let guard = SpanGuard {
-                state: SpanGuardState::Initial(clock),
-                data: Some(SpanGuardData {
-                    mdl: span_mdl,
-                    props: span_props,
-                }),
-                completion: None,
-            };
-
-            let frame = Frame::from_parts(ctxt, frame);
-
-            return (guard, frame);
-        }
-
-        // Check whether the span should be by filtering on a dummy event
-        let is_enabled = ctxt.with_current(|current_ctxt_props| {
-            filter.matches(
-                &evt.to_event()
-                    .map_props(|props| props.and_props(current_ctxt_props)),
-            )
-        });
-
-        // Create a frame based on the same dummy event
-        let frame = if is_enabled {
-            ctxt.open_push_for(evt, (&ctxt_props).and_props(&span_ctxt))
-        } else {
-            ctxt.open_push_for(
-                evt.map_props(|props| (KEY_CTXT_DISCARD, true).and_props(props)),
-                (&ctxt_props).and_props(&span_ctxt),
-            )
-        };
-
-        // Construct our guard type over the completion
-        let guard = SpanGuard {
-            state: SpanGuardState::Initial(clock),
-            data: Some(SpanGuardData {
-                mdl: span_mdl,
-                props: span_props,
-            }),
-            completion: if is_enabled { Some(completion) } else { None },
-        };
-
-        let frame = Frame::from_parts(ctxt, frame);
-
-        (guard, frame)
-    }
-
-    /**
-    Start the span.
-
-    From this point the span can be completed by either dropping this value, or by calling [`SpanGuard::complete`].
-    */
-    pub fn start(&mut self) {
-        if self.is_enabled() {
-            let state = self.state.take();
-
-            let SpanGuardState::Initial(clock) = state else {
-                self.state = state;
-                return;
-            };
-
-            self.state = SpanGuardState::Started(Timer::start(clock));
-        }
-    }
-
-    /**
-    Whether the span will call its completion.
-
-    If the filter called in [`SpanGuard::start`] evaluated to `false` then this method will also return `false`.
-    */
-    pub fn is_enabled(&self) -> bool {
-        self.completion.is_some()
-    }
-
-    /**
-    Set the default completion that will be called when the span is dropped or [`SpanGuard::complete`] is called.
-
-    Note that the [`Span`] passed to the [`Completion`] *will not* include properties from the ambient context.
-    This means getting the [`SpanCtxt`] via [`Span::ctxt`] will likely return `None`.
-    You can pull the [`SpanCtxt`] from the ambient [`Ctxt`]
-    */
-    #[must_use = "this method returns a new `SpanGuard` that will be immediately dropped unless used"]
-    pub fn with_completion<U: Completion>(mut self, completion: U) -> SpanGuard<'a, T, P, U> {
-        // Ensure this guard won't complete on drop
-        self.completion.take();
-
-        SpanGuard {
-            state: self.state.take(),
-            data: self.data.take(),
-            completion: Some(completion),
-        }
-    }
-
-    /**
-    Set the module of the span.
-    */
-    #[must_use = "this method returns a new `SpanGuard` that will be immediately dropped unless used"]
-    pub fn with_mdl(mut self, mdl: impl Into<Path<'a>>) -> Self {
-        if let Some(ref mut data) = self.data {
-            data.mdl = mdl.into();
-        }
-        self
-    }
-
-    /**
-    Set the name of the span.
-    */
-    #[must_use = "this method returns a new `SpanGuard` that will be immediately dropped unless used"]
-    pub fn with_name(
-        self,
-        name: impl Into<Str<'a>>,
-    ) -> SpanGuard<'a, T, And<(&'static str, Str<'a>), P>, F> {
-        self.map_props(|props| (KEY_SPAN_NAME, name.into()).and_props(props))
-    }
-
-    /**
-    Set the kind of the span.
-    */
-    #[must_use = "this method returns a new `SpanGuard` that will be immediately dropped unless used"]
-    pub fn with_kind(
-        self,
-        kind: impl Into<SpanKind>,
-    ) -> SpanGuard<'a, T, And<(&'static str, SpanKind), P>, F> {
-        self.map_props(|props| (KEY_SPAN_KIND, kind.into()).and_props(props))
-    }
-
-    /**
-    Set the links of the span.
-    */
-    #[must_use = "this method returns a new `SpanGuard` that will be immediately dropped unless used"]
-    #[cfg(feature = "alloc")]
-    pub fn with_links(
-        self,
-        links: impl Into<SpanLinkSet>,
-    ) -> SpanGuard<'a, T, And<(&'static str, SpanLinkSet), P>, F> {
-        self.map_props(|props| (KEY_SPAN_LINKS, links.into()).and_props(props))
-    }
-
-    /**
-    Set the properties of the span.
-
-    If the span is disabled then this method is a no-op.
-    */
-    #[must_use = "this method returns a new `SpanGuard` that will be immediately dropped unless used"]
-    pub fn with_props<U: Props>(self, props: U) -> SpanGuard<'a, T, U, F> {
-        self.map_props(|_| props)
-    }
-
-    /**
-    Map the properties of the span.
-
-    If the span is disabled then this method is a no-op.
-    */
-    #[must_use = "this method returns a new `SpanGuard` that will be immediately dropped unless used"]
-    pub fn map_props<U: Props>(mut self, map: impl FnOnce(P) -> U) -> SpanGuard<'a, T, U, F> {
-        let data = self.data.take().map(|data| SpanGuardData {
-            mdl: data.mdl,
-            props: map(data.props),
-        });
-
-        SpanGuard {
-            state: self.state.take(),
-            data,
-            completion: self.completion.take(),
-        }
-    }
-
-    /**
-    Push a property onto the span.
-    */
-    #[must_use = "this method returns a new `SpanGuard` that will be immediately dropped unless used"]
-    pub fn push_prop<K: ToStr, V: ToValue>(
-        self,
-        key: K,
-        value: V,
-    ) -> SpanGuard<'a, T, And<(K, V), P>, F> {
-        self.push_props((key, value))
-    }
-
-    /**
-    Push a set of properties onto the span.
-    */
-    #[must_use = "this method returns a new `SpanGuard` that will be immediately dropped unless used"]
-    pub fn push_props<U: Props>(self, props: U) -> SpanGuard<'a, T, And<U, P>, F> {
-        self.map_props(|current| props.and_props(current))
-    }
-
-    /**
-    Get exclusive access to the properties of the span.
-
-    If the span is disabled this method will return `None`.
-    */
-    pub fn props_mut(&mut self) -> Option<&mut P> {
-        self.data.as_mut().map(|data| &mut data.props)
-    }
-
-    /**
-    Complete the span.
-
-    If the span is disabled then this method is a no-op and will return `false`.
-    */
-    pub fn complete(mut self) -> bool {
-        self.complete_default()
-    }
-
-    fn complete_default(&mut self) -> bool {
-        if let (SpanGuardState::Started(timer), Some(data), Some(completion)) =
-            (self.state.take(), self.data.take(), self.completion.take())
-        {
-            completion.complete(Span::new(data.mdl, timer, data.props));
-
-            true
-        } else {
-            false
-        }
-    }
-
-    /**
-    Complete the span with the given closure.
-
-    If the span is disabled then the `complete` closure won't be called and this method will return `false`.
-    */
-    pub fn complete_with(mut self, completion: impl Completion) -> bool {
-        if let (SpanGuardState::Started(timer), Some(data), Some(_)) =
-            (self.state.take(), self.data.take(), self.completion.take())
-        {
-            completion.complete(Span::new(data.mdl, timer, data.props));
-
-            true
-        } else {
-            false
-        }
-    }
-}
-
-pub mod completion {
-    /*!
-    The [`Completion`] type.
-
-    A [`Completion`] is a visitor for a [`Span`] that's called by a [`crate::span::SpanGuard`] when it completes.
-    */
-
-    use emit_core::{
-        ctxt::Ctxt,
-        emitter::Emitter,
-        empty::Empty,
-        event::ToEvent,
-        props::{ErasedProps, Props},
-        runtime::Runtime,
-        template::Template,
-        value::{ToValue, Value},
-        well_known::{KEY_ERR, KEY_LVL},
-    };
-
-    use crate::{level::Level, span::Span};
-
-    use core::fmt;
-
-    /**
-    A receiver of [`Span`]s as they're completed by [`crate::span::SpanGuard`]s.
-    */
-    pub trait Completion {
-        /**
-        Receive a completing span.
-        */
-        fn complete<P: Props>(&self, span: Span<P>);
-    }
-
-    impl<'a, C: Completion + ?Sized> Completion for &'a C {
-        fn complete<P: Props>(&self, span: Span<P>) {
-            (**self).complete(span)
-        }
-    }
-
-    impl Completion for Empty {
-        fn complete<P: Props>(&self, _: Span<P>) {}
-    }
-
-    /**
-    A default [`Completion`] that emits spans through an [`Emitter`].
-
-    This type is a more sophisticated variant of [`FromEmitter`] that will:
-
-    - Include ambient context from `C` on span events.
-    - Detect panics and assign an error if it observes one.
-
-    This type can be created directly, or via [`default`].
-    */
-    pub struct Default<'a, E, C, L = Level> {
-        emitter: E,
-        ctxt: C,
-        tpl: Option<Template<'a>>,
-        lvl: Option<L>,
-        panic_lvl: Option<L>,
-    }
-
-    impl<'a, E: Emitter, C: Ctxt, L: ToValue> Completion for Default<'a, E, C, L> {
-        fn complete<P: Props>(&self, span: Span<P>) {
-            fn is_panicking() -> bool {
-                #[cfg(feature = "std")]
-                {
-                    std::thread::panicking()
-                }
-                #[cfg(not(feature = "std"))]
-                {
-                    false
-                }
-            }
-
-            let completion_props = if is_panicking() {
-                [
-                    self.panic_lvl
-                        .as_ref()
-                        .map(|lvl| Value::from_any(lvl))
-                        .or_else(|| Some(Value::from_any(&Level::Error)))
-                        .map(|lvl| (KEY_LVL, lvl)),
-                    Some((KEY_ERR, Value::from_any(&PanicError::UNKNOWN))),
-                ]
-            } else {
-                [
-                    self.lvl
-                        .as_ref()
-                        .map(|lvl| Value::from_any(lvl))
-                        .map(|lvl| (KEY_LVL, lvl)),
-                    None,
-                ]
-            };
-
-            let tpl = self.tpl.as_ref().unwrap_or_else(|| span.tpl()).by_ref();
-
-            let evt = span
-                .to_event()
-                .with_tpl(tpl)
-                .map_props(|span_props| completion_props.and_props(span_props));
-
-            emit_core::emit(&self.emitter, Empty, &self.ctxt, Empty, evt);
-        }
-    }
-
-    impl<'a, 'b, E: Emitter, C: Ctxt, L> Default<'a, &'b E, &'b C, L> {
-        /**
-        Create a default completion from the given runtime.
-        */
-        pub fn from_runtime<F, T, R>(rt: &'b Runtime<E, F, C, T, R>) -> Self {
-            Self::new(rt.emitter(), rt.ctxt())
-        }
-    }
-
-    impl<'a, E, C, L> Default<'a, E, C, L> {
-        /**
-        Wrap the given emitter and context.
-        */
-        pub const fn new(emitter: E, ctxt: C) -> Self {
-            Default {
-                emitter,
-                ctxt,
-                tpl: None,
-                lvl: None,
-                panic_lvl: None,
-            }
-        }
-
-        /**
-        A level to assign to the span on completion.
-
-        If the completion is called outside of a panic, this level will be used.
-        */
-        pub fn with_lvl(self, lvl: L) -> Self {
-            Default {
-                emitter: self.emitter,
-                ctxt: self.ctxt,
-                tpl: self.tpl,
-                lvl: Some(lvl),
-                panic_lvl: self.panic_lvl,
-            }
-        }
-
-        /**
-        A level to assign to the span on completion during a panic.
-        */
-        pub fn with_panic_lvl(self, lvl: L) -> Self {
-            Default {
-                emitter: self.emitter,
-                ctxt: self.ctxt,
-                tpl: self.tpl,
-                lvl: self.lvl,
-                panic_lvl: Some(lvl),
-            }
-        }
-
-        /**
-        A template to use for the span on completion.
-        */
-        pub fn with_tpl<'b>(self, tpl: impl Into<Template<'b>>) -> Default<'b, E, C, L> {
-            Default {
-                emitter: self.emitter,
-                ctxt: self.ctxt,
-                tpl: Some(tpl.into()),
-                lvl: self.lvl,
-                panic_lvl: self.panic_lvl,
-            }
-        }
-    }
-
-    /**
-    Create a default [`Completion`] from an [`Emitter`] and [`Ctxt`].
-
-    On completion, a [`Span`] will be emitted as an event using [`Span::to_event`].
-
-    If the completion is called during a panic, it will attach an error to the span.
-    */
-    pub const fn default<'a, E: Emitter, C: Ctxt>(emitter: E, ctxt: C) -> Default<'a, E, C> {
-        Default::new(emitter, ctxt)
-    }
-
-    /**
-    Create a default [`Completion`] from a [`Runtime`].
-
-    On completion, a [`Span`] will be emitted as an event using [`Span::to_event`].
-
-    If the completion is called during a panic, it will attach an error to the span.
-    */
-    pub fn default_from_runtime<'a, 'b, E: Emitter, F, C: Ctxt, T, R>(
-        rt: &'b Runtime<E, F, C, T, R>,
-    ) -> Default<'a, &'b E, &'b C> {
-        Default::from_runtime(rt)
-    }
-
-    pub(crate) struct PanicError {
-        #[cfg(feature = "std")]
-        payload: Option<std::borrow::Cow<'static, str>>,
-        #[cfg(not(feature = "std"))]
-        payload: Option<&'static str>,
-    }
-
-    impl PanicError {
-        const UNKNOWN: Self = PanicError { payload: None };
-
-        #[cfg(feature = "std")]
-        pub(crate) fn extract(payload: &Box<dyn std::any::Any + Send>) -> Self {
-            if let Some(payload) = payload.downcast_ref::<&str>() {
-                return PanicError {
-                    payload: Some(std::borrow::Cow::Borrowed(payload)),
-                };
-            }
-
-            if let Some(payload) = payload.downcast_ref::<std::string::String>() {
-                return PanicError {
-                    payload: Some(std::borrow::Cow::Owned(payload.clone())),
-                };
-            }
-
-            PanicError { payload: None }
-        }
-
-        pub(crate) fn get(&self) -> &str {
-            let Some(ref payload) = self.payload else {
-                return "panicked";
-            };
-
-            payload
-        }
-    }
-
-    impl fmt::Debug for PanicError {
-        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            fmt::Debug::fmt(self.get(), f)
-        }
-    }
-
-    impl fmt::Display for PanicError {
-        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            fmt::Display::fmt(self.get(), f)
-        }
-    }
-
-    impl core::error::Error for PanicError {}
-
-    impl ToValue for PanicError {
-        fn to_value(&self) -> Value<'_> {
-            Value::capture_error(self)
-        }
-    }
-
-    /**
-    A [`Completion`] from an [`Emitter`].
-
-    On completion, a [`Span`] will be emitted as an event using [`Span::to_event`].
-
-    This type can be created directly, or via [`from_emitter`].
-    */
-    pub struct FromEmitter<E>(E);
-
-    impl<E: Emitter> Completion for FromEmitter<E> {
-        fn complete<P: Props>(&self, span: Span<P>) {
-            self.0.emit(span)
-        }
-    }
-
-    impl<E> FromEmitter<E> {
-        /**
-        Wrap the given emitter.
-        */
-        pub const fn new(emitter: E) -> Self {
-            FromEmitter(emitter)
-        }
-    }
-
-    /**
-    Create a [`Completion`] from an [`Emitter`].
-
-    On completion, a [`Span`] will be emitted as an event using [`Span::to_event`].
-    */
-    pub const fn from_emitter<E: Emitter>(emitter: E) -> FromEmitter<E> {
-        FromEmitter(emitter)
-    }
-
-    /**
-    A [`Completion`] from a function.
-
-    This type can be created directly, or via [`from_fn`].
-    */
-    pub struct FromFn<F = fn(Span<&dyn ErasedProps>)>(F);
-
-    /**
-    Create a [`Completion`] from a function.
-    */
-    pub const fn from_fn<F: Fn(Span<&dyn ErasedProps>)>(f: F) -> FromFn<F> {
-        FromFn(f)
-    }
-
-    impl<F> FromFn<F> {
-        /**
-        Wrap the given completion function.
-        */
-        pub const fn new(completion: F) -> FromFn<F> {
-            FromFn(completion)
-        }
-    }
-
-    impl<F: Fn(Span<&dyn ErasedProps>)> Completion for FromFn<F> {
-        fn complete<P: Props>(&self, span: Span<P>) {
-            (self.0)(span.erase())
-        }
-    }
-
-    mod internal {
-        use super::*;
-
-        pub trait DispatchCompletion {
-            fn dispatch_complete(&self, span: Span<&dyn ErasedProps>);
-        }
-
-        pub trait SealedCompletion {
-            fn erase_completion(&self) -> crate::internal::Erased<&dyn DispatchCompletion>;
-        }
-    }
-
-    /**
-    An object-safe [`Completion`].
-
-    A `dyn ErasedCompletion` can be treated as `impl Completion`.
-    */
-    pub trait ErasedCompletion: internal::SealedCompletion {}
-
-    impl<T: Completion> ErasedCompletion for T {}
-
-    impl<T: Completion> internal::SealedCompletion for T {
-        fn erase_completion(&self) -> crate::internal::Erased<&dyn internal::DispatchCompletion> {
-            crate::internal::Erased(self)
-        }
-    }
-
-    impl<T: Completion> internal::DispatchCompletion for T {
-        fn dispatch_complete(&self, span: Span<&dyn ErasedProps>) {
-            self.complete(span)
-        }
-    }
-
-    impl<'a> Completion for dyn ErasedCompletion + 'a {
-        fn complete<P: Props>(&self, span: Span<P>) {
-            self.erase_completion().0.dispatch_complete(span.erase())
-        }
-    }
-
-    impl<'a> Completion for dyn ErasedCompletion + Send + Sync + 'a {
-        fn complete<P: Props>(&self, span: Span<P>) {
-            (self as &(dyn ErasedCompletion + 'a)).complete(span)
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use std::cell::Cell;
-
-        use emit_core::{emitter, path::Path};
-
-        #[test]
-        fn from_fn_completion() {
-            let called = Cell::new(false);
-
-            let completion = from_fn(|span| {
-                assert_eq!("test", span.name().unwrap());
-
-                called.set(true);
-            });
-
-            completion.complete(Span::new(
-                Path::new_raw("test"),
-                Empty,
-                ("span_name", "test"),
-            ));
-
-            assert!(called.get());
-        }
-
-        #[test]
-        fn erased_completion() {
-            let called = Cell::new(false);
-
-            let completion = from_fn(|span| {
-                assert_eq!("test", span.name().unwrap());
-
-                called.set(true);
-            });
-
-            let completion = &completion as &dyn ErasedCompletion;
-
-            completion.complete(Span::new(
-                Path::new_raw("test"),
-                Empty,
-                ("span_name", "test"),
-            ));
-
-            assert!(called.get());
-        }
-
-        #[test]
-        fn default_completion() {
-            let called = Cell::new(false);
-
-            let completion = default(
-                emitter::from_fn(|_| {
-                    called.set(true);
-                }),
-                Empty,
-            );
-
-            completion.complete(Span::new(Path::new_raw("test"), Empty, Empty));
-
-            assert!(called.get());
-        }
-
-        #[test]
-        fn default_completion_from_runtime() {
-            let called = Cell::new(false);
-
-            let rt = Runtime::default().with_emitter(emitter::from_fn(|_| {
-                called.set(true);
-            }));
-
-            let completion = default_from_runtime(&rt);
-
-            completion.complete(Span::new(Path::new_raw("test"), Empty, Empty));
-
-            assert!(called.get());
-        }
-
-        #[test]
-        fn default_completion_uses_lvl() {
-            let called = Cell::new(false);
-
-            let completion = default(
-                emitter::from_fn(|evt| {
-                    assert_eq!(Level::Info, evt.props().pull("lvl").unwrap());
-
-                    called.set(true);
-                }),
-                Empty,
-            )
-            .with_lvl(Level::Info);
-
-            completion.complete(Span::new(Path::new_raw("test"), Empty, Empty));
-
-            assert!(called.get());
-        }
-
-        #[test]
-        fn default_completion_uses_tpl() {
-            let called = Cell::new(false);
-
-            let completion = default(
-                emitter::from_fn(|evt| {
-                    assert_eq!("test template", evt.msg().to_string());
-
-                    called.set(true);
-                }),
-                Empty,
-            )
-            .with_lvl(Level::Info)
-            .with_tpl(Template::literal("test template"));
-
-            completion.complete(Span::new(Path::new_raw("test"), Empty, Empty));
-
-            assert!(called.get());
-        }
-
-        #[cfg(feature = "std")]
-        #[cfg(not(target_arch = "wasm32"))]
-        struct Guard<T: Completion>(T);
-
-        #[cfg(feature = "std")]
-        #[cfg(not(target_arch = "wasm32"))]
-        impl<T: Completion> Drop for Guard<T> {
-            fn drop(&mut self) {
-                self.0
-                    .complete(Span::new(Path::new_raw("test"), Empty, Empty));
-            }
-        }
-
-        #[test]
-        #[cfg(feature = "std")]
-        #[cfg(not(target_arch = "wasm32"))]
-        fn default_completion_detects_panics() {
-            let called = Cell::new(false);
-
-            let completion = default(
-                emitter::from_fn(|evt| {
-                    assert_eq!(Level::Error, evt.props().pull("lvl").unwrap());
-                    assert!(evt.props().get("err").is_some());
-
-                    called.set(true);
-                }),
-                Empty,
-            );
-
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                let _guard = Guard(completion);
-
-                panic!("explicit panic")
-            }));
-
-            assert!(called.get());
-        }
-
-        #[test]
-        #[cfg(feature = "std")]
-        #[cfg(not(target_arch = "wasm32"))]
-        fn default_completion_uses_panic_lvl() {
-            let called = Cell::new(false);
-
-            let completion = default(
-                emitter::from_fn(|evt| {
-                    assert_eq!(Level::Warn, evt.props().pull("lvl").unwrap());
-
-                    called.set(true);
-                }),
-                Empty,
-            )
-            .with_panic_lvl(Level::Warn);
-
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                let _guard = Guard(completion);
-
-                panic!("explicit panic")
-            }));
-
-            assert!(called.get());
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
