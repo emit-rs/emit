@@ -63,7 +63,8 @@ pub fn emit(
 ) {
     use self::{extent::ToExtent, props::Props};
 
-    if !filter.pre_matches(&evt) {
+    let pre_matches = filter.pre_matches(&evt);
+    if let Some(false) = pre_matches {
         return;
     }
 
@@ -76,7 +77,7 @@ pub fn emit(
             .with_extent(extent)
             .map_props(|props| props.and_props(ctxt));
 
-        if filter.matches(&evt) {
+        if pre_matches.unwrap_or_else(|| filter.matches(&evt)) {
             emitter.emit(evt);
         }
     });

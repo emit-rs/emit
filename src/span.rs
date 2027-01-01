@@ -40,13 +40,13 @@ use emit_core::well_known::KEY_SPAN_LINKS;
 pub use self::completion::Completion;
 use crate::{Frame, Timer, kind::Kind, level::Level};
 use core::{
+    cell::LazyCell,
     fmt, mem,
     num::{NonZeroU64, NonZeroU128},
     ops::ControlFlow,
     str::{self, FromStr},
 };
 use emit_core::props::FromProps;
-use std::cell::LazyCell;
 
 /**
 A [W3C Trace Id](https://www.w3.org/TR/trace-context/#trace-id).
@@ -989,7 +989,9 @@ impl<'a, T: Clock, P: Props, F: Completion> SpanGuard<'a, T, P, F> {
             .with_tpl(START_TEMPLATE.by_ref());
 
         // Check the pre-filter before attempting to construct a full event
-        if !filter.pre_matches(&evt) {
+        let pre_matches = filter.pre_matches(&evt);
+
+        if let Some(false) = pre_matches {
             let frame = ctxt.open_push_for(
                 evt.map_props(|props| (KEY_CTXT_DISCARD, true).and_props(props)),
                 (&ctxt_props).and_props(&span_ctxt),
@@ -1010,11 +1012,13 @@ impl<'a, T: Clock, P: Props, F: Completion> SpanGuard<'a, T, P, F> {
         }
 
         // Check whether the span should be by filtering on a dummy event
-        let is_enabled = ctxt.with_current(|current_ctxt_props| {
-            filter.matches(
-                &evt.to_event()
-                    .map_props(|props| props.and_props(current_ctxt_props)),
-            )
+        let is_enabled = pre_matches.unwrap_or_else(|| {
+            ctxt.with_current(|current_ctxt_props| {
+                filter.matches(
+                    &evt.to_event()
+                        .map_props(|props| props.and_props(current_ctxt_props)),
+                )
+            })
         });
 
         // Create a frame based on the same dummy event
