@@ -48,10 +48,11 @@ Emit an event.
 
 This function uses the components of the runtime to process the event. It will:
 
-1. Attempt to assign an extent to the event using [`clock::Clock::now`] if the event doesn't already have one.
-2. Add [`ctxt::Ctxt::Current`] to the event properties.
-3. Ensure the event passes [`filter::Filter::matches`].
-4. Emit the event through [`emitter::Emitter::emit`].
+1. Ensure the event passes [`filter::Filter::pre_matches`].
+2. Attempt to assign an extent to the event using [`clock::Clock::now`] if the event doesn't already have one.
+3. Add [`ctxt::Ctxt::Current`] to the event properties.
+4. Ensure the event passes [`filter::Filter::matches`].
+5. Emit the event through [`emitter::Emitter::emit`].
 */
 pub fn emit(
     emitter: impl emitter::Emitter,
@@ -61,6 +62,10 @@ pub fn emit(
     evt: impl event::ToEvent,
 ) {
     use self::{extent::ToExtent, props::Props};
+
+    if !filter.pre_matches(&evt) {
+        return;
+    }
 
     ctxt.with_current(|ctxt| {
         let evt = evt.to_event();

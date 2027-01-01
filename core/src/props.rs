@@ -10,14 +10,13 @@ Properties, also called attributes in some systems, are the structured data asso
 Well-known properties described in [`crate::well_known`] are used to extend `emit`'s event model with different kinds of diagnostic data.
 */
 
-use core::{borrow::Borrow, fmt, ops::ControlFlow};
-
 use crate::{
     and::And,
     empty::Empty,
     str::{Str, ToStr},
     value::{FromValue, ToValue, Value},
 };
+use core::{borrow::Borrow, cell::LazyCell, fmt, ops::ControlFlow};
 
 /**
 A collection of [`Str`] and [`Value`] pairs.
@@ -219,6 +218,57 @@ impl<P: Props> Props for Option<P> {
             Some(props) => props.size(),
             None => Some(0),
         }
+    }
+}
+
+impl<P: Props, I: FnOnce() -> P> Props for LazyCell<P, I> {
+    fn for_each<'kv, F: FnMut(Str<'kv>, Value<'kv>) -> ControlFlow<()>>(
+        &'kv self,
+        for_each: F,
+    ) -> ControlFlow<()> {
+        (**self).for_each(for_each)
+    }
+
+    fn get<'v, K: ToStr>(&'v self, key: K) -> Option<Value<'v>> {
+        (**self).get(key)
+    }
+
+    fn pull<'kv, V: FromValue<'kv>, K: ToStr>(&'kv self, key: K) -> Option<V> {
+        (**self).pull(key)
+    }
+
+    fn is_unique(&self) -> bool {
+        (**self).is_unique()
+    }
+
+    fn size(&self) -> Option<usize> {
+        (**self).size()
+    }
+}
+
+#[cfg(feature = "std")]
+impl<P: Props, I: FnOnce() -> P> Props for std::sync::LazyLock<P, I> {
+    fn for_each<'kv, F: FnMut(Str<'kv>, Value<'kv>) -> ControlFlow<()>>(
+        &'kv self,
+        for_each: F,
+    ) -> ControlFlow<()> {
+        (**self).for_each(for_each)
+    }
+
+    fn get<'v, K: ToStr>(&'v self, key: K) -> Option<Value<'v>> {
+        (**self).get(key)
+    }
+
+    fn pull<'kv, V: FromValue<'kv>, K: ToStr>(&'kv self, key: K) -> Option<V> {
+        (**self).pull(key)
+    }
+
+    fn is_unique(&self) -> bool {
+        (**self).is_unique()
+    }
+
+    fn size(&self) -> Option<usize> {
+        (**self).size()
     }
 }
 
@@ -1916,6 +1966,17 @@ mod tests {
         assert_eq!(1, props.pull::<i32, _>("a").unwrap());
 
         assert!(props.is_unique());
+    }
+
+    #[test]
+    fn lazy_cell_props() {
+        todo!()
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn lazy_lock_props() {
+        todo!()
     }
 
     #[test]

@@ -46,6 +46,7 @@ use core::{
     str::{self, FromStr},
 };
 use emit_core::props::FromProps;
+use std::cell::LazyCell;
 
 /**
 A [W3C Trace Id](https://www.w3.org/TR/trace-context/#trace-id).
@@ -2418,7 +2419,6 @@ pub struct SpanGuard<'a, T: Clock, P: Props, F: Completion> {
 
 struct SpanGuardData<'a, P: Props> {
     mdl: Path<'a>,
-    ctxt: SpanCtxt,
     props: P,
 }
 
@@ -2500,15 +2500,32 @@ impl<'a, T: Clock, P: Props, F: Completion> SpanGuard<'a, T, P, F> {
         span_props: P,
     ) -> (Self, Frame<C>) {
         let span_mdl = span_mdl.into();
+        let span_ctxt = LazyCell::new(|| SpanCtxt::current(&ctxt).new_child(rng));
+        let span_filter_props = (&span_props).and_props(&ctxt_props).and_props(&span_ctxt);
 
-        let span_ctxt = SpanCtxt::current(&ctxt).new_child(rng);
+        let evt = Span::new(span_mdl.by_ref(), Empty, span_filter_props)
+            .with_tpl(START_TEMPLATE.by_ref());
 
-        let evt = Span::new(
-            span_mdl.by_ref(),
-            Empty,
-            (&span_props).and_props(&ctxt_props).and_props(&span_ctxt),
-        )
-        .with_tpl(START_TEMPLATE.by_ref());
+        // Check the pre-filter before attempting to construct a full event
+        if !filter.pre_matches(&evt) {
+            let frame = ctxt.open_push_for(
+                evt.map_props(|props| (KEY_CTXT_DISCARD, true).and_props(props)),
+                (&ctxt_props).and_props(&span_ctxt),
+            );
+
+            let guard = SpanGuard {
+                state: SpanGuardState::Initial(clock),
+                data: Some(SpanGuardData {
+                    mdl: span_mdl,
+                    props: span_props,
+                }),
+                completion: None,
+            };
+
+            let frame = Frame::from_parts(ctxt, frame);
+
+            return (guard, frame);
+        }
 
         // Check whether the span should be by filtering on a dummy event
         let is_enabled = ctxt.with_current(|current_ctxt_props| {
@@ -2520,10 +2537,9 @@ impl<'a, T: Clock, P: Props, F: Completion> SpanGuard<'a, T, P, F> {
 
         // Create a frame based on the same dummy event
         let frame = if is_enabled {
-            Frame::push_for(ctxt, evt, (&ctxt_props).and_props(&span_ctxt))
+            ctxt.open_push_for(evt, (&ctxt_props).and_props(&span_ctxt))
         } else {
-            Frame::push_for(
-                ctxt,
+            ctxt.open_push_for(
                 evt.map_props(|props| (KEY_CTXT_DISCARD, true).and_props(props)),
                 (&ctxt_props).and_props(&span_ctxt),
             )
@@ -2534,11 +2550,12 @@ impl<'a, T: Clock, P: Props, F: Completion> SpanGuard<'a, T, P, F> {
             state: SpanGuardState::Initial(clock),
             data: Some(SpanGuardData {
                 mdl: span_mdl,
-                ctxt: span_ctxt,
                 props: span_props,
             }),
             completion: if is_enabled { Some(completion) } else { None },
         };
+
+        let frame = Frame::from_parts(ctxt, frame);
 
         (guard, frame)
     }
@@ -2549,14 +2566,16 @@ impl<'a, T: Clock, P: Props, F: Completion> SpanGuard<'a, T, P, F> {
     From this point the span can be completed by either dropping this value, or by calling [`SpanGuard::complete`].
     */
     pub fn start(&mut self) {
-        let state = mem::replace(&mut self.state, SpanGuardState::Completed);
+        if self.is_enabled() {
+            let state = self.state.take();
 
-        let SpanGuardState::Initial(clock) = state else {
-            self.state = state;
-            return;
-        };
+            let SpanGuardState::Initial(clock) = state else {
+                self.state = state;
+                return;
+            };
 
-        self.state = SpanGuardState::Started(Timer::start(clock));
+            self.state = SpanGuardState::Started(Timer::start(clock));
+        }
     }
 
     /**
@@ -2651,7 +2670,6 @@ impl<'a, T: Clock, P: Props, F: Completion> SpanGuard<'a, T, P, F> {
     pub fn map_props<U: Props>(mut self, map: impl FnOnce(P) -> U) -> SpanGuard<'a, T, U, F> {
         let data = self.data.take().map(|data| SpanGuardData {
             mdl: data.mdl,
-            ctxt: data.ctxt,
             props: map(data.props),
         });
 

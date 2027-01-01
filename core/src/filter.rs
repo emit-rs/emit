@@ -26,6 +26,23 @@ pub trait Filter {
     fn matches<E: ToEvent>(&self, evt: E) -> bool;
 
     /**
+    Evaluate a smaller version of an event against a cheaper partial version of the filter.
+
+    The `evt` given to `pre_matches` must carry the same template and module as one later passed to `matches`, but may have no extent and no or fewer properties.
+
+    `pre_matches` is a superset of `matches`.
+    It can return `true` when `matches` would return `false`, but must only return `false` if `matches` would too.
+
+    Implementors of `Filter` are encouraged to implement `pre_matches` when events can be filtered by a subset.
+    */
+    // TODO: `-> Option<bool>` where `None` means "unsure" and `Some` means "definite", so don't check `matches`
+    fn pre_matches<E: ToEvent>(&self, evt: E) -> bool {
+        let _ = evt;
+
+        true
+    }
+
+    /**
     `self && other`.
 
     If `self` evaluates to `true` then `other` will be evaluated.
@@ -54,12 +71,20 @@ impl<'a, F: Filter + ?Sized> Filter for &'a F {
     fn matches<E: ToEvent>(&self, evt: E) -> bool {
         (**self).matches(evt)
     }
+
+    fn pre_matches<E: ToEvent>(&self, evt: E) -> bool {
+        (**self).pre_matches(evt)
+    }
 }
 
 #[cfg(feature = "alloc")]
 impl<'a, F: Filter + ?Sized + 'a> Filter for alloc::boxed::Box<F> {
     fn matches<E: ToEvent>(&self, evt: E) -> bool {
         (**self).matches(evt)
+    }
+
+    fn pre_matches<E: ToEvent>(&self, evt: E) -> bool {
+        (**self).pre_matches(evt)
     }
 }
 
@@ -68,6 +93,10 @@ impl<'a, F: Filter + ?Sized + 'a> Filter for alloc::sync::Arc<F> {
     fn matches<E: ToEvent>(&self, evt: E) -> bool {
         (**self).matches(evt)
     }
+
+    fn pre_matches<E: ToEvent>(&self, evt: E) -> bool {
+        (**self).pre_matches(evt)
+    }
 }
 
 impl<F: Filter> Filter for Option<F> {
@@ -75,6 +104,13 @@ impl<F: Filter> Filter for Option<F> {
         match self {
             Some(filter) => filter.matches(evt),
             None => Empty.matches(evt),
+        }
+    }
+
+    fn pre_matches<E: ToEvent>(&self, evt: E) -> bool {
+        match self {
+            Some(filter) => filter.pre_matches(evt),
+            None => Empty.pre_matches(evt),
         }
     }
 }
@@ -96,14 +132,36 @@ A [`Filter`] from a function.
 
 This type can be created directly, or via [`from_fn`].
 */
-pub struct FromFn<F = fn(Event<&dyn ErasedProps>) -> bool>(F);
+pub struct FromFn<F = fn(Event<&dyn ErasedProps>) -> bool, P = Empty>(F, P);
 
 impl<F> FromFn<F> {
     /**
     Wrap the given filter function.
     */
     pub const fn new(filter: F) -> FromFn<F> {
-        FromFn(filter)
+        FromFn(filter, Empty)
+    }
+}
+
+impl<F, P> FromFn<F, P> {
+    /**
+    Wrap the given filter and pre-filter functions.
+
+    Note the parameter ordering accepts the full filter *first*, and the pre-filter *second*.
+
+    The pre-filter will become the filter's [`Filter::pre_matches`] implementation.
+    */
+    pub const fn new_with_pre_filter(filter: F, pre_filter: P) -> FromFn<F, P> {
+        FromFn(filter, pre_filter)
+    }
+
+    /**
+    Set a pre-filter function.
+
+    The pre-filter will become the filter's [`Filter::pre_matches`] implementation.
+    */
+    pub fn with_pre_filter<U>(self, pre_filter: U) -> FromFn<F, U> {
+        FromFn(self.0, pre_filter)
     }
 }
 
@@ -113,11 +171,40 @@ impl<F: Fn(Event<&dyn ErasedProps>) -> bool> Filter for FromFn<F> {
     }
 }
 
+impl<F: Fn(Event<&dyn ErasedProps>) -> bool, P: Fn(Event<&dyn ErasedProps>) -> bool> Filter
+    for FromFn<F, P>
+{
+    fn matches<E: ToEvent>(&self, evt: E) -> bool {
+        (self.0)(evt.to_event().erase())
+    }
+
+    fn pre_matches<E: ToEvent>(&self, evt: E) -> bool {
+        (self.1)(evt.to_event().erase())
+    }
+}
+
 /**
 Create a [`Filter`] from a function.
 */
 pub const fn from_fn<F: Fn(Event<&dyn ErasedProps>) -> bool>(f: F) -> FromFn<F> {
-    FromFn(f)
+    FromFn(f, Empty)
+}
+
+/**
+Create a [`Filter`] from a pair of filter and pre-filter functions.
+
+Note the parameter ordering accepts the full filter *first*, and the pre-filter *second*.
+
+The pre-filter will become the filter's [`Filter::pre_matches`] implementation.
+*/
+pub const fn from_fn_with_pre_filter<
+    F: Fn(Event<&dyn ErasedProps>) -> bool,
+    P: Fn(Event<&dyn ErasedProps>) -> bool,
+>(
+    filter: F,
+    pre_filter: P,
+) -> FromFn<F, P> {
+    FromFn(filter, pre_filter)
 }
 
 /**
@@ -153,6 +240,10 @@ impl<T: Filter, U: Filter> Filter for And<T, U> {
 
         self.left().matches(&evt) && self.right().matches(&evt)
     }
+
+    fn pre_matches<E: ToEvent>(&self, evt: E) -> bool {
+        self.left().pre_matches(&evt) && self.right().pre_matches(&evt)
+    }
 }
 
 impl<T: Filter, U: Filter> Filter for Or<T, U> {
@@ -161,6 +252,10 @@ impl<T: Filter, U: Filter> Filter for Or<T, U> {
 
         self.left().matches(&evt) || self.right().matches(&evt)
     }
+
+    fn pre_matches<E: ToEvent>(&self, evt: E) -> bool {
+        self.left().pre_matches(&evt) || self.right().pre_matches(&evt)
+    }
 }
 
 mod internal {
@@ -168,6 +263,7 @@ mod internal {
 
     pub trait DispatchFilter {
         fn dispatch_matches(&self, evt: &Event<&dyn ErasedProps>) -> bool;
+        fn dispatch_pre_matches(&self, evt: &Event<&dyn ErasedProps>) -> bool;
     }
 
     pub trait SealedFilter {
@@ -194,6 +290,9 @@ impl<T: Filter> internal::DispatchFilter for T {
     fn dispatch_matches(&self, evt: &Event<&dyn ErasedProps>) -> bool {
         self.matches(evt)
     }
+    fn dispatch_pre_matches(&self, evt: &Event<&dyn ErasedProps>) -> bool {
+        self.pre_matches(evt)
+    }
 }
 
 impl<'a> Filter for dyn ErasedFilter + 'a {
@@ -202,11 +301,21 @@ impl<'a> Filter for dyn ErasedFilter + 'a {
             .0
             .dispatch_matches(&evt.to_event().erase())
     }
+
+    fn pre_matches<E: ToEvent>(&self, evt: E) -> bool {
+        self.erase_filter()
+            .0
+            .dispatch_pre_matches(&evt.to_event().erase())
+    }
 }
 
 impl<'a> Filter for dyn ErasedFilter + Send + Sync + 'a {
     fn matches<E: ToEvent>(&self, evt: E) -> bool {
         (self as &(dyn ErasedFilter + 'a)).matches(evt)
+    }
+
+    fn pre_matches<E: ToEvent>(&self, evt: E) -> bool {
+        (self as &(dyn ErasedFilter + 'a)).pre_matches(evt)
     }
 }
 
