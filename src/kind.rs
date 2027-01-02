@@ -200,6 +200,12 @@ impl Filter for KindFilter {
     fn matches<E: ToEvent>(&self, evt: E) -> bool {
         evt.to_event().props().pull::<Kind, _>(KEY_EVT_KIND) == Some(self.0)
     }
+
+    fn pre_matches<E: ToEvent>(&self, evt: E) -> Option<bool> {
+        let kind = evt.to_event().props().pull::<Kind, _>(KEY_EVT_KIND)?;
+
+        Some(kind == self.0)
+    }
 }
 
 #[cfg(test)]
@@ -276,6 +282,11 @@ mod tests {
             crate::Empty,
             crate::Empty,
         )));
+    }
+
+    #[test]
+    fn kind_pre_filter() {
+        todo!()
     }
 
     #[cfg(feature = "sval")]

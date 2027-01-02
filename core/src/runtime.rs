@@ -423,6 +423,10 @@ impl<T: Filter> Filter for AssertInternal<T> {
     fn matches<E: ToEvent>(&self, evt: E) -> bool {
         self.0.matches(evt)
     }
+
+    fn pre_matches<E: ToEvent>(&self, evt: E) -> Option<bool> {
+        self.0.pre_matches(evt)
+    }
 }
 
 impl<T: Ctxt> Ctxt for AssertInternal<T> {

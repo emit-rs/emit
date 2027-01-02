@@ -281,6 +281,12 @@ impl<L: for<'a> FromValue<'a> + Ord + Default> Filter for MinLevelFilter<L> {
             .unwrap_or(&L::default())
             >= &self.min
     }
+
+    fn pre_matches<E: ToEvent>(&self, evt: E) -> Option<bool> {
+        let lvl = evt.to_event().props().pull::<L, _>(KEY_LVL)?;
+
+        Some(lvl >= self.min)
+    }
 }
 
 impl InternalFilter for MinLevelFilter {}
@@ -380,14 +386,11 @@ mod alloc_support {
 
             self
         }
-    }
 
-    impl<L: for<'a> FromValue<'a> + Ord + Default> Filter for MinLevelPathMap<L> {
-        fn matches<E: ToEvent>(&self, evt: E) -> bool {
-            let evt = evt.to_event();
-
-            let path = evt.mdl();
-
+        fn find_filter<'a>(&'a self, path: &'_ Path) -> impl Filter + 'a
+        where
+            L: for<'b> FromValue<'b> + Ord + Default,
+        {
             // Find the most specific path to the given node
             let mut node = &self.root;
             let mut filter = self.root.min_level.as_ref();
@@ -403,7 +406,21 @@ mod alloc_support {
                 filter = node.min_level.as_ref().or(filter);
             }
 
-            filter.matches(evt)
+            filter
+        }
+    }
+
+    impl<L: for<'a> FromValue<'a> + Ord + Default> Filter for MinLevelPathMap<L> {
+        fn matches<E: ToEvent>(&self, evt: E) -> bool {
+            let evt = evt.to_event();
+
+            self.find_filter(evt.mdl()).matches(evt)
+        }
+
+        fn pre_matches<E: ToEvent>(&self, evt: E) -> Option<bool> {
+            let evt = evt.to_event();
+
+            self.find_filter(evt.mdl()).pre_matches(evt)
         }
     }
 
@@ -446,6 +463,11 @@ mod alloc_support {
                 crate::Empty,
                 (KEY_LVL, Level::Error),
             )));
+        }
+
+        #[test]
+        fn min_level_pre_filter() {
+            todo!()
         }
 
         #[test]
@@ -697,6 +719,11 @@ mod tests {
             crate::Empty,
             (KEY_LVL, LVL_INFO),
         )));
+    }
+
+    #[test]
+    fn min_level_pre_filter() {
+        todo!()
     }
 
     #[test]
