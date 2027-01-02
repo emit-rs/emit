@@ -826,6 +826,31 @@ impl<S: Fn(&SpanCtxt) -> bool> Filter for TraceparentFilter<S> {
         // If the event is not a span then include it
         true
     }
+
+    fn pre_matches<E: ToEvent>(&self, evt: E) -> Option<bool> {
+        // This method follows the same rough shape as `matches` above
+
+        let evt = evt.to_event();
+
+        // If the event is a span then run the sampler over its incoming traceparent
+        if emit::kind::is_span_filter().pre_matches(&evt)? {
+            // If we're already in a trace then use its sampling decision
+            if let Some(ActiveCtxt { trace_flags, .. }) = active_current().ctxt {
+                return Some(trace_flags.is_sampled());
+            }
+
+            if self.sampler.is_some() {
+                // If there's a sampler we can't run it without the full event
+                None
+            } else {
+                // If there's no sampler then we'll always include the span
+                Some(true)
+            }
+        } else {
+            // If the event is not a span then we'll always include it
+            Some(true)
+        }
+    }
 }
 
 /**
@@ -842,6 +867,10 @@ impl Filter for InSampledTraceFilter {
         };
 
         trace_flags.is_sampled()
+    }
+
+    fn pre_matches<E: ToEvent>(&self, evt: E) -> Option<bool> {
+        Some(self.matches(evt))
     }
 }
 
@@ -881,9 +910,17 @@ thread_local! {
 }
 
 fn active_join_from_ctxt(evt_props: impl Props, props: impl Props) -> Active {
-    let incoming = Incoming::from_props(evt_props.pull(KEY_CTXT_DISCARD).unwrap_or(false), props);
+    let discard = evt_props.pull(KEY_CTXT_DISCARD).unwrap_or(false);
 
-    ACTIVE.with(|active| active.borrow().clone().join_from_ctxt(incoming))
+    let active = active_current();
+
+    // If we're discarding then return now without touching `props` at all
+    // This is an optimization that avoids possibly computing span ids we're not going to use
+    if discard && active.ctxt.is_some() {
+        return active;
+    }
+
+    active.join_from_ctxt(Incoming::from_props(discard, props))
 }
 
 fn active_swap(incoming: &mut Active) {
@@ -2695,6 +2732,11 @@ mod tests {
     }
 
     #[test]
+    fn traceparent_span_pre_sampler() {
+        todo!()
+    }
+
+    #[test]
     fn tracestate_get_set() {
         assert_eq!("", Tracestate::current().get());
         assert_eq!(Tracestate::empty(), Tracestate::current());
@@ -2734,6 +2776,11 @@ mod tests {
     fn in_trace_filter_includes_or_excludes_untraced_events() {
         assert!(in_sampled_trace_filter(true).matches(emit::evt!("event")));
         assert!(!in_sampled_trace_filter(false).matches(emit::evt!("event")));
+    }
+
+    #[test]
+    fn in_trace_pre_filter_includes_or_excludes_traced_events() {
+        todo!()
     }
 
     #[test]

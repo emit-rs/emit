@@ -65,6 +65,11 @@ macro_rules! define_runtime {
                 emit::info!(rt: $rt, when: emit::filter::from_fn(|_| false), "run {user_id}", user_id: i.int, region: i.short, ratio: i.float);
             }
 
+            #[inline(never)]
+            fn when_off_pre(i: &Input) {
+                emit::info!(rt: $rt, when: emit::filter::from_fn_with_pre_fn(|_| false, |_| Some(false)), "run {user_id}", user_id: i.int, region: i.short, ratio: i.float);
+            }
+
             pub fn all(runner: &mut impl Runner) {
                 let input = Input::new();
 
@@ -72,6 +77,7 @@ macro_rules! define_runtime {
 
                 bench_pipeline(runner, concat!("event/", $name, "/p3/unleveled").into(), 1, || unleveled(black_box(&input)));
                 bench_pipeline(runner, concat!("event/", $name, "/p3/when_off").into(), 0, || when_off(black_box(&input)));
+                bench_pipeline(runner, concat!("event/", $name, "/p3/when_off_pre").into(), 0, || when_off_pre(black_box(&input)));
 
                 // Events that pick up properties from the ambient context
                 Frame::push(($rt).ctxt(), prop_list(&KEYS[64..72], Values::Int)).call(|| {

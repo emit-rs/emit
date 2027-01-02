@@ -819,6 +819,16 @@ impl<A: Filter, B: Filter> Filter for FirstDefined<A, B> {
 
         self.1.matches(evt)
     }
+
+    fn pre_matches<E: ToEvent>(&self, evt: E) -> Option<bool> {
+        let evt = evt.to_event();
+
+        if let Some(ref first) = self.0 {
+            return first.pre_matches(evt);
+        }
+
+        self.1.pre_matches(evt)
+    }
 }
 
 pub trait MdlControlParam {
@@ -969,19 +979,35 @@ pub struct __PrivateBeginSpanFilter<'a, 'b, E, F, C, T, R, W: ?Sized, CL: ?Sized
     completion_lvl: Option<&'b CL>,
 }
 
+impl<'a, 'b, E, F: Filter, C, T, R, W: Filter + ?Sized, CL: CaptureLevel + ?Sized>
+    __PrivateBeginSpanFilter<'a, 'b, E, F, C, T, R, W, CL>
+{
+    fn lvl_prop<'c>(&'c self) -> impl Props + 'c {
+        self.completion_lvl
+            .and_then(|completion_lvl| completion_lvl.capture())
+            .map(|completion_lvl| (KEY_LVL, completion_lvl))
+    }
+
+    fn filter<'c>(&'c self) -> impl Filter + 'c {
+        FirstDefined(self.when, self.rt.filter())
+    }
+}
+
 impl<'a, 'b, E, F: Filter, C, T, R, W: Filter + ?Sized, CL: CaptureLevel + ?Sized> Filter
     for __PrivateBeginSpanFilter<'a, 'b, E, F, C, T, R, W, CL>
 {
     fn matches<ET: ToEvent>(&self, evt: ET) -> bool {
-        let evt = evt.to_event();
+        self.filter().matches(
+            evt.to_event()
+                .map_props(|props| self.lvl_prop().and_props(props)),
+        )
+    }
 
-        let lvl_prop = self
-            .completion_lvl
-            .and_then(|completion_lvl| completion_lvl.capture())
-            .map(|completion_lvl| (KEY_LVL, completion_lvl));
-
-        FirstDefined(self.when, self.rt.filter())
-            .matches(evt.map_props(|props| lvl_prop.and_props(props)))
+    fn pre_matches<ET: ToEvent>(&self, evt: ET) -> Option<bool> {
+        self.filter().pre_matches(
+            evt.to_event()
+                .map_props(|props| self.lvl_prop().and_props(props)),
+        )
     }
 }
 

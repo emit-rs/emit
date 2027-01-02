@@ -148,6 +148,12 @@ macro_rules! define_runtime {
             }
 
             #[inline(never)]
+            #[emit::info_span(rt: $rt, when: emit::filter::from_fn_with_pre_fn(|_| false, |_| Some(false)), "run {user_id}", user_id: i.int, region: i.short, ratio: i.float)]
+            fn when_off_pre(i: &Input) {
+                black_box(i);
+            }
+
+            #[inline(never)]
             #[emit::info_span(rt: $rt, "parent {request_id}", request_id: i.int, topic: i.short, lag: i.uint)]
             fn in_span(i: &Input, f: impl FnOnce()) {
                 black_box(i);
@@ -162,6 +168,7 @@ macro_rules! define_runtime {
 
                 bench_pipeline(runner, format!("{prefix}/p3/unleveled"), 1, || unleveled(black_box(&input)));
                 bench_pipeline(runner, format!("{prefix}/p3/when_off"), 0, || when_off(black_box(&input)));
+                bench_pipeline(runner, format!("{prefix}/p3/when_off_pre"), 0, || when_off_pre(black_box(&input)));
 
                 bench_pipeline(runner, format!("{prefix}/evt5/on"), 1, || on::evt5(black_box(&input)));
                 bench_pipeline(runner, format!("{prefix}/evt5/off"), 0, || off::evt5(black_box(&input)));
