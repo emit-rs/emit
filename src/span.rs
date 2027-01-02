@@ -1082,13 +1082,15 @@ impl<'a, T: Clock, P: Props, F: Completion> SpanGuard<'a, T, P, F> {
     */
     #[must_use = "this method returns a new `SpanGuard` that will be immediately dropped unless used"]
     pub fn with_completion<U: Completion>(mut self, completion: U) -> SpanGuard<'a, T, P, U> {
+        let is_enabled = self.is_enabled();
+
         // Ensure this guard won't complete on drop
         self.completion.take();
 
         SpanGuard {
             state: self.state.take(),
             data: self.data.take(),
-            completion: Some(completion),
+            completion: if is_enabled { Some(completion) } else { None },
         }
     }
 

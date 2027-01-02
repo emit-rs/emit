@@ -839,19 +839,9 @@ impl<S: Fn(&SpanCtxt) -> bool> Filter for TraceparentFilter<S> {
                 return Some(trace_flags.is_sampled());
             }
 
-            // If we're starting a new trace then run the sampler
-            if let Some(ref sampler) = self.sampler {
-                let span_ctxt = evt.props().collect::<SpanCtxt>();
-
-                // It would be unexpected for an event to carry `evt_kind: "span"`, but empty or
-                // incomplete span context. Just in case though, we only attempt to run the sampler
-                // in the pre-filter here if we do find both a trace id and a span id
-                if span_ctxt.trace_id().is_some() && span_ctxt.span_id().is_some() {
-                    Some(sampler(&span_ctxt))
-                } else {
-                    // We can't determine whether the span should be included or excluded yet
-                    None
-                }
+            if self.sampler.is_some() {
+                // If there's a sampler we can't run it without the full event
+                None
             } else {
                 // If there's no sampler then we'll always include the span
                 Some(true)
@@ -920,9 +910,17 @@ thread_local! {
 }
 
 fn active_join_from_ctxt(evt_props: impl Props, props: impl Props) -> Active {
-    let incoming = Incoming::from_props(evt_props.pull(KEY_CTXT_DISCARD).unwrap_or(false), props);
+    let discard = evt_props.pull(KEY_CTXT_DISCARD).unwrap_or(false);
 
-    ACTIVE.with(|active| active.borrow().clone().join_from_ctxt(incoming))
+    let active = active_current();
+
+    // If we're discarding then return now without touching `props` at all
+    // This is an optimization that avoids possibly computing span ids we're not going to use
+    if discard && active.ctxt.is_some() {
+        return active;
+    }
+
+    active.join_from_ctxt(Incoming::from_props(discard, props))
 }
 
 fn active_swap(incoming: &mut Active) {
